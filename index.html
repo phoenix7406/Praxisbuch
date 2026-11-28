@@ -1468,8 +1468,166 @@ const posBrutto=p=>r2(pnum(p.menge)*pnum(p.preis)*(1-pnum(p.rabatt)/100));
 const posMwst=p=>{const b=posBrutto(p),s=pnum(p.mwst);return r2(b*s/(100+s))};
 const sums=r=>{let b=0,m=0;(r.pos||[]).forEach(p=>{b+=posBrutto(p);m+=posMwst(p)});return{brutto:r2(b),mwst:r2(m),netto:r2(b-m)}};
 const faellig=r=>addDays(r.datum,r.ziel??14);
-const status=r=>{if(r.storno)return["storniert","bad"];if(r.bezahlt)return["bezahlt","good"];return faellig(r)<today()?["überfällig","warn"]:["offen",""]};
 const naechsteNr=(year)=>{const pre=year+"-";let mx=0;DB.rechnungen.forEach(r=>{if(r.nr.startsWith(pre))mx=Math.max(mx,parseInt(r.nr.slice(5))||0)});return pre+String(mx+1).padStart(3,"0")};
+/* ---------- v8: Zahlungen, Gutschrift, Aufbewahrung, Versand ---------- */
+const isGS=r=>r.typ==="gutschrift";
+const zahlungenRaw=r=>r.zahlungen?r.zahlungen:(r.bezahlt?[{id:"alt",datum:r.bezahlt,betrag:sums(r).brutto,art:r.zahlart||""}]:[]);
+const zahlungen=r=>(r.storno&&!r.stornoRe)?[]:zahlungenRaw(r);
+const gezahlt=r=>r2(zahlungen(r).reduce((a,z)=>a+pnum(z.betrag),0));
+const gutschriften=r=>DB.rechnungen.filter(g=>isGS(g)&&g.ref===r.id);
+const netBrutto=r=>r2(sums(r).brutto+gutschriften(r).reduce((a,g)=>a+sums(g).brutto,0));
+const rest=r=>isGS(r)||(r.storno&&!r.stornoRe)?0:r2(netBrutto(r)-gezahlt(r));
+const istOffen=r=>!isGS(r)&&Math.abs(rest(r))>0.004;
+const istBezahlt=r=>!isGS(r)&&!r.storno&&gezahlt(r)>0&&Math.abs(rest(r))<=0.004;
+const lockedR=r=>!!(r.storno||isGS(r)||zahlungenRaw(r).length||(!r.neu&&gutschriften(r).length));
+const syncPaid=r=>{const z=zahlungenRaw(r);r.bezahlt=(z.length&&gezahlt(r)>0&&rest(r)<=0.004)?z[z.length-1].datum:"";r.zahlart=z.length?(z[z.length-1].art||""):""};
+const nrOf=id=>(DB.rechnungen.find(x=>x.id===id)||{}).nr||"";
+const versandInfo=r=>{const l=(r.versand||[]).slice(-1)[0];return l?` <span class="pill">per E-Mail versendet am ${dt(l.datum)}</span>`:""};
+const status=r=>{
+  if(isGS(r))return[r.voll?"Stornorechnung":"Gutschrift",""];
+  if(r.storno&&!r.stornoRe)return["storniert","bad"];
+  const rs=rest(r),g=gezahlt(r);
+  if(rs<-0.004)return["Erstattung offen","warn"];
+  if(r.storno)return["storniert","bad"];
+  if(netBrutto(r)<=0.004&&gutschriften(r).length)return["gutgeschrieben","bad"];
+  if(g>0&&rs<=0.004)return["bezahlt","good"];
+  const od=faellig(r)<today();
+  if(g>0)return[od?"überfällig (Rest)":"teilbezahlt","warn"];
+  return od?["überfällig","warn"]:["offen",""]};
+const incRows=y=>{const L=[];DB.rechnungen.forEach(r=>{if(isGS(r))return;const s=sums(r);zahlungen(r).forEach(z=>{if(!String(z.datum||"").startsWith(String(y)))return;const b=pnum(z.betrag),m=s.brutto?r2(s.mwst*b/s.brutto):0;L.push({nr:r.nr,datum:r.datum,bezahlt:z.datum,zahlart:z.art||"",brutto:b,mwst:m,netto:r2(b-m),rid:r.id})})});return L.sort((a,b)=>a.bezahlt<b.bezahlt?-1:a.bezahlt>b.bezahlt?1:0)};
+function makeGutschrift(orig,sel,voll,grund){
+  const y=String(today()).slice(0,4),neg=orig.pos.filter((_,i)=>sel.includes(i)).map(p=>({...p,menge:-Math.abs(pnum(p.menge))}));
+  const g={id:uid(),typ:"gutschrift",nr:naechsteNr(y),patient:orig.patient,datum:today(),leistdat:orig.leistdat||orig.datum,ref:orig.id,refNr:orig.nr,refDatum:orig.datum,voll:!!voll,grund:grund||"",ziel:0,pos:neg,hinweis:"",bezahlt:"",zahlart:"",storno:false,zahlungen:[]};
+  mutate(d=>{d.rechnungen.push(g);if(voll){const o=d.rechnungen.find(x=>x.id===orig.id);if(o){o.storno=true;o.stornoRe=g.id}}});
+  return g}
+function gsSheet(voll){
+  const r=draft;
+  sheet(`<form data-form="gs" data-voll="${voll?1:0}"><p class="sub">${voll?"Die Rechnung wird vollständig storniert. Es entsteht eine Stornorechnung mit eigener Nummer. Die ursprüngliche Rechnung bleibt als Beleg erhalten.":"Wählen Sie die Positionen, die gutgeschrieben werden. Es entsteht ein eigener Beleg mit eigener Nummer."}</p>
+  ${r.pos.map((p,i)=>`<label class="chk"><input type="checkbox" name="p${i}" checked ${voll?"disabled":""}> ${esc(p.bez)} <span style="color:var(--muted)">${num(posBrutto(p))} €</span></label>`).join("")}
+  <label class="f" style="margin-top:10px">Grund (erscheint auf dem Beleg)<input name="grund" value="${voll?"Stornierung der Rechnung":""}"></label>
+  <div class="bar"><button class="btn primary" type="submit">${voll?"Stornorechnung erstellen":"Gutschrift erstellen"}</button><button class="btn" type="button" data-act="closeSheet">Abbrechen</button></div></form>`,voll?"Rechnung stornieren":"Gutschrift erstellen")}
+function zahlSheet(erst){
+  const rs=rest(draft),bet=erst?-rs:rs;
+  sheet(`<form data-form="paid" data-modus="${erst?"erst":"zahl"}"><p class="sub">${erst?"Zu erstatten":"Noch offen"}: <b>${num(bet)} €</b></p><div class="grid"><label class="f">${erst?"Erstattet":"Bezahlt"} am<input type="date" name="datum" value="${today()}" required></label><label class="f">Betrag €<input name="betrag" inputmode="decimal" value="${num(bet).replace(/\./g,"")}" required></label><label class="f">${erst?"Erstattung per":"Zahlungsart"}<select name="art">${["Überweisung","Bar","EC-Karte","PayPal"].map(o=>`<option>${o}</option>`).join("")}</select></label></div><div class="bar"><button class="btn primary" type="submit">Buchen</button><button class="btn" type="button" data-act="closeSheet">Abbrechen</button></div></form>`,erst?"Erstattung buchen":"Zahlung buchen")}
+function markVersand(r,an){const e={datum:today(),an:an||""};mutate(d=>{const x=d.rechnungen.find(i=>i.id===r.id);if(x)x.versand=[...(x.versand||[]),e]});draft.versand=[...(draft.versand||[]),e]}
+
+/* ---- Aufbewahrungsfristen ---- */
+const FR=()=>({rech:+DB.praxis.fristRech||8,pat:+DB.praxis.fristPat||10,hyg:+DB.praxis.fristHyg||5});
+const yOf=d=>+String(d||"").slice(0,4)||0;
+function fristReport(){
+  const cy=new Date().getFullYear(),F=FR(),due=(y,n)=>y>0&&cy>=y+n+1;
+  const jahre={};const cnt=(k,arr)=>arr.forEach(x=>{const y=yOf(x.datum);if(due(y,F.rech)){(jahre[y]=jahre[y]||{y,rech:0,ausg:0,kasse:0,fahrt:0})[k]++}});
+  cnt("rech",DB.rechnungen);cnt("ausg",DB.ausgaben);cnt("kasse",DB.kasse);cnt("fahrt",DB.fahrten);
+  const pats=[];DB.patienten.forEach(p=>{
+    const ds=[...DB.behandlungen.filter(b=>b.patient===p.id),...DB.befunde.filter(b=>b.patient===p.id),...DB.termine.filter(t=>t.patient===p.id)].map(x=>x.datum).filter(Boolean).sort();
+    if(!ds.length)return;const last=yOf(ds[ds.length-1]);if(!due(last,F.pat))return;
+    const blocked=DB.rechnungen.some(r=>r.patient===p.id&&!due(yOf(r.datum),F.rech));if(blocked)return;
+    pats.push({id:p.id,name:patName(p),last:ds[ds.length-1]})});
+  const hyg={};DB.hygiene.forEach(h=>{const y=yOf(h.datum);if(due(y,F.hyg))hyg[y]=(hyg[y]||0)+1});
+  return{F,jahre:Object.values(jahre).sort((a,b)=>a.y-b.y),pats,hyg:Object.entries(hyg).map(([y,n])=>({y:+y,n})).sort((a,b)=>a.y-b.y)}}
+const fristAnz=()=>{const R=fristReport();return R.jahre.length+R.pats.length+R.hyg.length};
+function vFristen(){
+  const R=fristReport(),cy=new Date().getFullYear();
+  return `<div class="bar"><button class="btn small" data-go="einstellungen">‹ Einstellungen</button></div><h1>Aufbewahrung und Löschen</h1>
+  <p class="sub">Hier sehen Sie, was nach Ablauf der Aufbewahrungsfrist gelöscht werden kann. Nichts wird automatisch gelöscht.</p>
+  <div class="note">Die Fristen laufen jeweils bis Ende des Kalenderjahres. Voreinstellung: Rechnungen, Ausgaben, Kassenbuch und Fahrtenbuch 8 Jahre, Patientenunterlagen 10 Jahre, Hygienenachweise 5 Jahre. Bitte stimmen Sie die Fristen mit Ihrem Steuerberater und Ihrem Berufsverband ab. Erstellen Sie vor dem Löschen eine Sicherung.</div>
+  <form data-form="fristen" class="card"><div class="grid"><label class="f">Buchhaltung (Jahre)<input name="rech" inputmode="numeric" value="${R.F.rech}"></label><label class="f">Patientenunterlagen (Jahre)<input name="pat" inputmode="numeric" value="${R.F.pat}"></label><label class="f">Hygienenachweise (Jahre)<input name="hyg" inputmode="numeric" value="${R.F.hyg}"></label></div><div class="bar" style="margin-bottom:0"><button class="btn primary" type="submit">Fristen speichern</button><button class="btn" type="button" data-act="backup">Jetzt Sicherung erstellen</button></div></form>
+  <h2>Buchungsjahre</h2>${R.jahre.length?`<div class="list">${R.jahre.map(j=>`<div class="row"><div class="main"><div class="t">${j.y}</div><div class="s">${j.rech} Rechnung${j.rech===1?"":"en"} (inkl. Gutschriften), ${j.ausg} Ausgabe${j.ausg===1?"":"n"}, ${j.kasse} Kassenbuch-Eintrag${j.kasse===1?"":"träge"}, ${j.fahrt} Fahrt${j.fahrt===1?"":"en"}</div></div><button class="btn small" data-act="exportJahr" data-id="${j.y}">CSV</button><button class="btn small danger" data-act="delJahr" data-id="${j.y}">Löschen</button></div>`).join("")}</div>`:'<div class="list"><div class="empty">Keine Buchungsjahre mit abgelaufener Frist.</div></div>'}
+  <h2>Patientenunterlagen</h2>${R.pats.length?`<div class="list">${R.pats.map(p=>`<div class="row"><div class="main"><div class="t">${esc(p.name)}</div><div class="s">Letzter Eintrag ${dt(p.last)}</div></div><button class="btn small" data-go="akte" data-id="${p.id}">Akte</button><button class="btn small danger" data-act="delPatFrist" data-id="${p.id}">Löschen</button></div>`).join("")}</div><p class="sub">Beim Löschen verschwinden Stammdaten, Anamnese, Einwilligung, Befunde mit Fotos, Behandlungen und Termine.</p>`:'<div class="list"><div class="empty">Keine Patientenakten mit abgelaufener Frist.</div></div>'}
+  <h2>Hygienenachweise</h2>${R.hyg.length?`<div class="list">${R.hyg.map(h=>`<div class="row"><div class="main"><div class="t">${h.y}</div><div class="s">${h.n} Protokolleintr${h.n===1?"ag":"äge"}</div></div><button class="btn small danger" data-act="delHygJahr" data-id="${h.y}">Löschen</button></div>`).join("")}</div>`:'<div class="list"><div class="empty">Keine Hygienenachweise mit abgelaufener Frist.</div></div>'}
+  <p class="sub">Stand: ${dt(today())}. Aktuelles Jahr: ${cy}.</p>`}
+
+/* ---- PDF (ohne Zusatzbibliothek) ---- */
+const _U=[667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611],_L=[556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500],_BU=[722,722,722,722,667,611,778,722,278,556,722,611,833,722,778,667,778,722,667,611,722,667,944,667,667,611],_BL=[556,611,556,611,556,333,611,611,278,278,556,278,889,611,611,611,611,389,556,333,611,556,778,556,556,500];
+const _P={" ":278,"!":278,'"':355,"#":556,"$":556,"%":889,"&":667,"'":191,"(":333,")":333,"*":389,"+":584,",":278,"-":333,".":278,"/":278,":":278,";":278,"<":584,"=":584,">":584,"?":556,"@":1015,"[":278,"\\":278,"]":278,"^":469,"_":556,"`":333,"{":334,"|":260,"}":334,"~":584,"·":278,"„":333,"“":333,"”":333};
+function cw(c,b){const m={"ä":"a","ö":"o","ü":"u","Ä":"A","Ö":"O","Ü":"U"};c=m[c]||c;const k=c.charCodeAt(0);
+  if(k>=65&&k<=90)return(b?_BU:_U)[k-65];if(k>=97&&k<=122)return(b?_BL:_L)[k-97];if(c>="0"&&c<="9")return 556;if(c==="ß")return 611;if(b&&(c===":"||c===";"))return 333;return _P[c]||556}
+const tw=(s,sz,b)=>[...String(s)].reduce((a,c)=>a+cw(c,b),0)*sz/1000;
+const WIN={"€":128,"‚":130,"„":132,"…":133,"‘":145,"’":146,"“":147,"”":148,"•":149,"–":150,"—":151,"−":45};
+const pdfEsc=s=>[...String(s)].map(c=>{let k=WIN[c]!==undefined?WIN[c]:c.charCodeAt(0);if(k>255)k=63;const ch=String.fromCharCode(k);return ch==="\\"||ch==="("||ch===")"?"\\"+ch:ch}).join("");
+function wrapT(s,w,sz,b){const out=[];String(s).split("\n").forEach(par=>{let line="";par.split(" ").forEach(wd=>{const t=line?line+" "+wd:wd;if(tw(t,sz,b)>w&&line){out.push(line);line=wd}else line=t});out.push(line)});return out}
+function qrMods(t){try{const Q=window.__QR,b=unescape(encodeURIComponent(t));let q=null;for(let v=1;v<=40&&!q;v++){try{const x=new Q(v,0);x.addData(b);x.make();q=x}catch(_){}}return q}catch(_){return null}}
+async function logoJpeg(src){return new Promise(res=>{const im=new Image();im.onload=()=>{try{const k=Math.min(1,700/im.width),w=Math.round(im.width*k),h=Math.round(im.height*k),c=document.createElement("canvas");c.width=w;c.height=h;const x=c.getContext("2d");x.fillStyle="#fff";x.fillRect(0,0,w,h);x.drawImage(im,0,0,w,h);const u=c.toDataURL("image/jpeg",.9),bin=atob(u.split(",")[1]),a=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)a[i]=bin.charCodeAt(i);res({a,w,h})}catch(_){res(null)}};im.onerror=()=>res(null);im.src=src})}
+async function buildPdf(r){
+  const P=DB.praxis,p=pat(r.patient),s=sums(r),gs=isGS(r),W=595,H=842,M=56,R=W-M;
+  const titel=gs?(r.voll?"Stornorechnung":"Gutschrift"):"Rechnung";
+  const G=gs?[]:gutschriften(r),Z=gs?[]:zahlungen(r),rs=gs?0:rest(r),pages=[];let c="",y=0;
+  const T=(x,yy,t,sz=10,b=false,al="l")=>{const w=tw(t,sz,b);const xx=al==="r"?x-w:al==="c"?x-w/2:x;c+=`BT /F${b?2:1} ${sz} Tf ${xx.toFixed(2)} ${yy.toFixed(2)} Td (${pdfEsc(t)}) Tj ET\n`};
+  const LN=(x1,y1,x2,y2,w=.6)=>{c+=`${w} w ${x1} ${y1} m ${x2} ${y2} l S\n`};
+  const newPage=()=>{if(c)pages.push(c);c="";y=H-M};
+  newPage();let img=null;if(P.logo)img=await logoJpeg(P.logo);let imgPlace=null;
+  if(img){const mh=60,mw=220,k=Math.min(mw/img.w,mh/img.h),w=img.w*k,h=img.h*k;imgPlace={x:(W-w)/2,y:y-h,w,h};y-=h+16}
+  const L0=y;[[P.name,true,12],[P.inhaber],[P.strasse],[[P.plz,P.ort].filter(Boolean).join(" ")],[[P.telefon,P.email].filter(Boolean).join(" · ")],[P.steuernr?"Steuernr.: "+P.steuernr:""]].forEach(([t,b,sz])=>{if(t){T(M,y,t,sz||9.5,!!b);y-=13}});
+  let ry=L0;T(R,ry,titel,13,true,"r");ry-=15;T(R,ry,"Nr. "+r.nr,10,false,"r");ry-=13;T(R,ry,"Datum: "+dt(r.datum),10,false,"r");ry-=13;
+  if(gs){T(R,ry,"zu Rechnung Nr. "+r.refNr+" vom "+dt(r.refDatum),10,false,"r");ry-=13}else if(r.leistdat){T(R,ry,"Leistungsdatum: "+dt(r.leistdat),10,false,"r");ry-=13}
+  y=Math.min(y,ry)-26;
+  [[p?.anrede,[p?.vorname,p?.nachname].filter(Boolean).join(" ")].filter(Boolean).join(" "),p?.strasse,[p?.plz,p?.ort].filter(Boolean).join(" ")].forEach(t=>{if(t){T(M,y,t,10.5);y-=14}});
+  y-=18;const cM=330,cP=425;
+  const head=()=>{T(M,y,"Leistung",9.5,true);T(cM,y,"Menge",9.5,true,"r");T(cP,y,"Einzelpreis",9.5,true,"r");T(R,y,"Betrag",9.5,true,"r");y-=5;LN(M,y,R,y,.8);y-=14};head();
+  r.pos.forEach(x=>{const ls=wrapT(x.bez,cM-M-60,10,false);if(y<130){newPage();head()}
+    T(M,y,ls[0],10);T(cM,y,num(pnum(x.menge)).replace(/,00$/,""),10,false,"r");T(cP,y,num(pnum(x.preis))+" €",10,false,"r");T(R,y,num(posBrutto(x))+" €",10,false,"r");y-=13;
+    ls.slice(1).forEach(l=>{T(M,y,l,10);y-=13});if(pnum(x.rabatt)){T(M,y,"abzgl. "+num(pnum(x.rabatt))+" % Rabatt",8.5);y-=12}y-=3});
+  LN(M,y+6,R,y+6,.6);y-=8;
+  const row=(lab,val,b)=>{if(y<90){newPage()}T(cP+30,y,lab,b?10.5:10,b,"r");T(R,y,val,b?10.5:10,b,"r");y-=14};
+  if(!P.kleinunternehmer){const mw={};r.pos.forEach(x=>{const k=pnum(x.mwst);mw[k]=(mw[k]||0)+posMwst(x)});Object.keys(mw).filter(k=>+k>0).forEach(k=>row("enthaltene MwSt "+num(+k)+" %",num(mw[k])+" €"))}
+  row(gs?"Gutschriftbetrag":"Gesamtbetrag",num(s.brutto)+" €",true);
+  G.forEach(g=>row("Gutschrift Nr. "+g.nr,num(sums(g).brutto)+" €"));
+  Z.forEach(z=>row((pnum(z.betrag)<0?"Erstattung":"Zahlung")+" vom "+dt(z.datum)+(z.art?" ("+z.art+")":""),num(-pnum(z.betrag))+" €"));
+  if(!gs&&(G.length||Z.length)){y-=2;row(rs<-0.004?"Zu erstatten":"Noch zu zahlen",num(Math.abs(rs))+" €",true)}
+  y-=8;const para=(t,sz=9)=>{wrapT(t,R-M,sz,false).forEach(l=>{if(y<70)newPage();T(M,y,l,sz);y-=sz+3.5});y-=4};
+  para(P.kleinunternehmer?"Gemäß § 19 UStG wird keine Umsatzsteuer berechnet.":"Medizinische Fußpflege ist nach § 4 Nr. 14 UStG von der Umsatzsteuer befreit, soweit sie heilberuflich erbracht wird.");
+  if(gs){if(r.grund)para("Grund: "+r.grund,10);const o=DB.rechnungen.find(x=>x.id===r.ref);if(o)para(rest(o)<-0.004?"Der Betrag wird Ihnen erstattet.":"Der Betrag wird mit der Rechnung verrechnet.",10)}
+  if(r.hinweis)para(r.hinweis,10);
+  if(!gs&&rs>0.004){const txt=Z.length||G.length?"Bitte überweisen Sie den offenen Betrag bis ":"Bitte überweisen Sie den Betrag bis ";
+    const t=txt+dt(faellig(r))+(P.iban?" auf das Konto "+P.iban+(P.bic?" ("+P.bic+")":"")+(P.bank?", "+P.bank:""):"")+".";
+    const ep=epcText({nr:r.nr},{brutto:rs}),qm=ep?qrMods(ep):null,sz=110;
+    if(y<sz+110)newPage();const top=y+8;
+    wrapT(t,qm?R-M-sz-20:R-M,10,false).forEach(l=>{T(M,y,l,10);y-=14});
+    if(qm){const n=qm.getModuleCount(),z=4,k=sz/(n+2*z);let d="";
+      for(let i=0;i<n;i++)for(let j=0;j<n;j++)if(qm.isDark(i,j))d+=`${(R-sz+(j+z)*k).toFixed(2)} ${(top-(i+z+1)*k).toFixed(2)} ${k.toFixed(3)} ${k.toFixed(3)} re\n`;
+      c+=`q 1 1 1 rg ${R-sz} ${top-sz} ${sz} ${sz} re f 0 g\n${d}f Q\n`;T(R-sz,top-sz-9,"GiroCode: mit der Banking-App scannen",7);y=Math.min(y,top-sz-18)}
+    y-=10}
+  if(P.fusszeile){y-=6;para(P.fusszeile,9)}
+  pages.push(c);
+  /* Datei zusammensetzen */
+  const parts=[],offs=[];let len=0;const S=str=>{const a=new Uint8Array(str.length);for(let i=0;i<str.length;i++)a[i]=str.charCodeAt(i)&255;return a};
+  const push=a=>{parts.push(a);len+=a.length};const obj=(n,body)=>{offs[n]=len;push(S(n+" 0 obj\n"));push(typeof body==="string"?S(body):body);push(S("\nendobj\n"))};
+  push(S("%PDF-1.4\n%\xE2\xE3\xCF\xD3\n"));
+  const np=pages.length,first=7;
+  obj(1,"<< /Type /Catalog /Pages 2 0 R >>");
+  obj(2,"<< /Type /Pages /Count "+np+" /Kids ["+pages.map((_,i)=>(first+1+i*2)+" 0 R").join(" ")+"] >>");
+  obj(3,"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+  obj(4,"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>");
+  obj(5,"<< /Producer (Praxisbuch) >>");
+  if(img){offs[6]=len;push(S("6 0 obj\n<< /Type /XObject /Subtype /Image /Width "+img.w+" /Height "+img.h+" /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length "+img.a.length+" >>\nstream\n"));push(img.a);push(S("\nendstream\nendobj\n"))}else obj(6,"<< >>");
+  const resid=img?"/XObject << /Im1 6 0 R >> ":"";
+  let n=first;pages.forEach((pc,i)=>{const cs=pc+(i===0&&imgPlace?`q ${imgPlace.w.toFixed(2)} 0 0 ${imgPlace.h.toFixed(2)} ${imgPlace.x.toFixed(2)} ${imgPlace.y.toFixed(2)} cm /Im1 Do Q\n`:"");
+    const b=S(cs);obj(n,"<< /Length "+b.length+" >>\nstream\n"+cs+"\nendstream");
+    obj(n+1,"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents "+n+" 0 R /Resources << /Font << /F1 3 0 R /F2 4 0 R >> "+resid+">> >>");n+=2});
+  const total=n,xo=len;let x="xref\n0 "+total+"\n0000000000 65535 f \n";
+  for(let i=1;i<total;i++)x+=String(offs[i]||0).padStart(10,"0")+" 00000 n \n";
+  x+="trailer\n<< /Size "+total+" /Root 1 0 R /Info 5 0 R >>\nstartxref\n"+xo+"\n%%EOF\n";push(S(x));
+  const out=new Uint8Array(len);let o=0;parts.forEach(a=>{out.set(a,o);o+=a.length});return out}
+const rNamePdf=r=>(isGS(r)?(r.voll?"Stornorechnung":"Gutschrift"):"Rechnung")+"-"+r.nr+".pdf";
+async function sharePdf(r,subject,text){
+  const bytes=await buildPdf(r),file=new File([bytes],rNamePdf(r),{type:"application/pdf"});
+  try{if(navigator.canShare&&navigator.canShare({files:[file]})){await navigator.share({files:[file],title:subject,text});return"shared"}}catch(e){if(e&&e.name==="AbortError")return"abort"}
+  const u=URL.createObjectURL(new Blob([bytes],{type:"application/pdf"})),a=document.createElement("a");a.href=u;a.download=rNamePdf(r);document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),6000);return"download"}
+function mailText(r){
+  const p=pat(r.patient),P=DB.praxis,gs=isGS(r),t=gs?(r.voll?"Stornorechnung":"Gutschrift"):"Rechnung",an=p?.anrede==="Frau"?"Sehr geehrte Frau "+p.nachname+",":p?.anrede==="Herr"?"Sehr geehrter Herr "+p.nachname+",":"Guten Tag "+[p?.vorname,p?.nachname].filter(Boolean).join(" ")+",";
+  const b=sums(r).brutto,rs=gs?0:rest(r);
+  let x=an+"\n\nanbei erhalten Sie die "+t+" Nr. "+r.nr+" vom "+dt(r.datum)+" über "+num(Math.abs(b))+" €.";
+  if(!gs&&rs>0.004)x+="\n\nBitte überweisen Sie "+num(rs)+" € bis "+dt(faellig(r))+(P.iban?" auf das Konto "+P.iban+(P.bic?" ("+P.bic+")":"")+".":".");
+  if(gs)x+="\n\n"+(r.grund?r.grund+". ":"")+"Der Betrag wird mit der ursprünglichen Rechnung "+r.refNr+" verrechnet bzw. erstattet.";
+  return x+"\n\nMit freundlichen Grüßen\n"+[P.inhaber,P.name].filter(Boolean).join("\n")+(P.telefon?"\n"+P.telefon:"")}
+function mailSheet(){
+  const r=draft,p=pat(r.patient),t=isGS(r)?(r.voll?"Stornorechnung":"Gutschrift"):"Rechnung";
+  sheet(`<p class="sub">Die PDF-Datei wird erstellt und über das Teilen-Menü an Ihre Mail-App übergeben. Dort wählen Sie „Mail“ und senden. Rechnungen enthalten Gesundheitsdaten: prüfen Sie die Adresse sorgfältig.</p>
+  <label class="f">An<input id="mTo" type="email" value="${esc(p?.email||"")}" placeholder="E-Mail-Adresse des Patienten"></label>
+  <label class="f">Betreff<input id="mSub" value="${esc(t+" "+r.nr+" – "+DB.praxis.name)}"></label>
+  <label class="f">Text<textarea id="mTxt" style="min-height:190px">${esc(mailText(r))}</textarea></label>
+  <div class="bar"><button class="btn primary" data-act="mailPdf">PDF erstellen und senden</button><button class="btn" data-act="mailOnly">Nur E-Mail-Text öffnen</button><button class="btn" data-act="pdfOnly">Nur PDF speichern</button><button class="btn" data-act="closeSheet">Abbrechen</button></div>`,"Per E-Mail senden")}
+
 const pat=id=>DB.patienten.find(p=>p.id===id);
 const patName=p=>p?[p.nachname,p.vorname].filter(Boolean).join(", "):"(gelöscht)";
 const leist=id=>DB.leistungen.find(l=>l.id===id);
@@ -1479,7 +1637,7 @@ const NAV=[["home","Start","home"],["termine","Termine","cal"],["patienten","Pat
 const nav=(v,id=null,sub=null)=>{ui.view=v;ui.id=id;ui.sub=sub;render();window.scrollTo(0,0)};
 function toast(t){document.querySelectorAll(".toast").forEach(x=>x.remove());const e=document.createElement("div");e.className="toast";e.setAttribute("role","status");e.textContent=t;document.body.appendChild(e);setTimeout(()=>e.remove(),2600)}
 function render(){
-  const cur=({patient:"patienten",einw:"patienten",akte:"patienten",mahnung:"rechnungen",rechnung:"rechnungen",beleg:"rechnungen",lieferanten:"ausgaben",hygdruck:"geraete"})[ui.view]||ui.view;const TAB=["home","termine","patienten","rechnungen"],curTab=TAB.includes(cur)?cur:"mehr";
+  const cur=({fristen:"einstellungen",patient:"patienten",einw:"patienten",akte:"patienten",mahnung:"rechnungen",rechnung:"rechnungen",beleg:"rechnungen",lieferanten:"ausgaben",hygdruck:"geraete"})[ui.view]||ui.view;const TAB=["home","termine","patienten","rechnungen"],curTab=TAB.includes(cur)?cur:"mehr";
   const side=NAV.map(([k,l,i])=>`<button data-go="${k}" ${cur===k?'aria-current="page"':""}>${ic(i)}${l}</button>`).join("");
   const tabs=TAB.map(k=>NAV.find(n=>n[0]===k)).map(([k,l,i])=>`<button data-go="${k}" ${curTab===k?'aria-current="page"':""}>${ic(i)}${l}</button>`).join("")+`<button data-go="mehr" ${curTab==="mehr"?'aria-current="page"':""}>${ic("more")}Mehr</button>`;
   $("#app").innerHTML=`<nav class="side" aria-label="Hauptmenü"><div class="brand">${DB.praxis.logo?`<img class="logo-side" src="${DB.praxis.logo}" alt="">`:""}${esc(DB.praxis.name)}<small>Praxisbuch</small></div>${side}<div class="grow"></div></nav>
@@ -1489,15 +1647,15 @@ function render(){
 function view(){switch(ui.view){
  case"home":return vHome();case"termine":return vTermine();case"mehr":return vMehr();case"kasse":return vKasse();case"lager":return vLager();case"geraete":return vGeraete();case"lieferanten":return vLieferanten();case"einw":return vEinw();case"hygdruck":return vHygDruck();case"fahrten":return vFahrten();case"mahnung":return vMahnung();case"akte":return vAkte();case"patienten":return vPatienten();case"patient":return vPatient();
  case"rechnungen":return vRechnungen();case"rechnung":return vRechnung();case"beleg":return vBeleg();
- case"preise":return vPreise();case"ausgaben":return vAusgaben();case"auswertung":return vAuswertung();case"einstellungen":return vEinst();}
+ case"preise":return vPreise();case"ausgaben":return vAusgaben();case"auswertung":return vAuswertung();case"einstellungen":return vEinst();case"fristen":return vFristen();}
  return""}
 
 /* ---------- Start ---------- */
 function vHome(){
   const y=new Date().getFullYear(),act=DB.rechnungen.filter(r=>!r.storno);
-  const offen=act.filter(r=>!r.bezahlt),offSum=offen.reduce((a,r)=>a+sums(r).brutto,0);
-  const ueb=offen.filter(r=>faellig(r)<today());const heute=DB.termine.filter(t=>t.datum===today()&&t.status!=="abgesagt").sort(terminSort);
-  const ums=act.filter(r=>r.bezahlt&&r.bezahlt.startsWith(y)).reduce((a,r)=>a+sums(r).brutto,0);
+  const offen=DB.rechnungen.filter(istOffen),offSum=offen.reduce((a,r)=>a+Math.max(0,rest(r)),0);
+  const ueb=offen.filter(r=>rest(r)>0.004&&faellig(r)<today());const heute=DB.termine.filter(t=>t.datum===today()&&t.status!=="abgesagt").sort(terminSort);
+  const ums=incRows(y).reduce((a,r)=>a+r.brutto,0);
   const ausg=DB.ausgaben.filter(a=>a.datum.startsWith(y)).reduce((s,a)=>s+pnum(a.brutto),0);
   return `<h1>Guten Tag</h1><p class="sub">${new Date().toLocaleDateString("de-DE",{weekday:"long",day:"numeric",month:"long",year:"numeric"})}</p>
   <div class="bar"><button class="btn primary" data-act="neuRechnung">Neue Rechnung</button><button class="btn" data-act="neuTermin">Neuer Termin</button><button class="btn" data-act="neuPatient">Neuer Patient</button></div>
@@ -1513,8 +1671,8 @@ function vHome(){
 function rechList(list,empty){
   if(!list.length)return `<div class="list"><div class="empty">${empty}</div></div>`;
   return `<div class="list">${list.map(r=>{const[s,c]=status(r);return `<div class="row" tabindex="0" data-go="rechnung" data-id="${r.id}">
-   <div class="main"><div class="t">${esc(r.nr)} · ${esc(patName(pat(r.patient)))}</div><div class="s">${dt(r.datum)} · fällig ${dt(faellig(r))}</div></div>
-   <span class="pill ${c}">${s}</span><div class="amt">${eur(sums(r).brutto)}</div></div>`}).join("")}</div>`}
+   <div class="main"><div class="t">${esc(r.nr)} · ${esc(patName(pat(r.patient)))}</div><div class="s">${dt(r.datum)}${isGS(r)?" · zu Rechnung "+esc(r.refNr):" · fällig "+dt(faellig(r))}</div></div>
+   <span class="pill ${c}">${s}</span><div class="amt">${eur(!isGS(r)&&rest(r)>0.004?rest(r):sums(r).brutto)}</div></div>`}).join("")}</div>`}
 
 /* ---------- Patienten ---------- */
 function vPatienten(){
@@ -1560,7 +1718,7 @@ function behForm(b,pid,tid){b=b||{};const kmL=DB.leistungen.find(l=>l.einheit===
 /* ---------- Rechnungen ---------- */
 function vRechnungen(){
   const f=ui.filter;let l=DB.rechnungen.slice().sort((a,b)=>a.nr<b.nr?1:-1);
-  if(f==="offen")l=l.filter(r=>!r.bezahlt&&!r.storno);else if(f==="bezahlt")l=l.filter(r=>r.bezahlt&&!r.storno);
+  if(f==="offen")l=l.filter(istOffen);else if(f==="bezahlt")l=l.filter(istBezahlt);
   return `<h1>Rechnungen</h1><p class="sub">Nummern werden automatisch vergeben (JJJJ-001).</p>
   <div class="bar">${["offen","bezahlt","alle"].map(k=>`<button class="btn small ${f===k?"primary":""}" data-filter="${k}">${k[0].toUpperCase()+k.slice(1)}</button>`).join("")}<span class="spacer"></span><button class="btn primary" data-act="neuRechnung">Neue Rechnung</button></div>${rechList(l,"Keine Rechnungen in dieser Ansicht.")}`}
 function newRechnung(pid,beh){const r={id:uid(),nr:"",patient:pid||"",datum:today(),leistdat:today(),ziel:DB.praxis.ziel||14,pos:[],hinweis:"",bezahlt:"",zahlart:"",storno:false,neu:true,beh:[]};
@@ -1569,27 +1727,37 @@ function newRechnung(pid,beh){const r={id:uid(),nr:"",patient:pid||"",datum:toda
   if(beh&&beh.length)r.leistdat=beh[beh.length-1].datum;return r}
 let draft=null;
 function vRechnung(){
-  const r=draft;if(!r)return`<p>Keine Rechnung geöffnet.</p>`;const s=sums(r),ro=r.storno||!!r.bezahlt;
+  const r=draft;if(!r)return`<p>Keine Rechnung geöffnet.</p>`;const s=sums(r),ro=lockedR(r),gs=isGS(r);
+  const Z=r.neu||gs?[]:zahlungen(r),rs=r.neu?0:rest(r),G=r.neu||gs?[]:gutschriften(r),legacy=r.storno&&!r.stornoRe;
   return `<div class="bar"><button class="btn small" data-go="rechnungen">‹ Rechnungen</button></div>
-  <h1>${r.neu?"Neue Rechnung":"Rechnung "+esc(r.nr)}</h1>
-  <p class="sub">${r.neu?"Die Nummer wird beim Speichern vergeben.":(()=>{const[t,c]=status(r);return `<span class="pill ${c}">${t}</span>`+mahnInfo(r)})()}</p>
+  <h1>${r.neu?"Neue Rechnung":(gs?(r.voll?"Stornorechnung ":"Gutschrift "):"Rechnung ")+esc(r.nr)}</h1>
+  <p class="sub">${r.neu?"Die Nummer wird beim Speichern vergeben.":(()=>{const[t,c]=status(r);return `<span class="pill ${c}">${t}</span>`+(gs?` zu Rechnung ${esc(r.refNr)}`:"")+mahnInfo(r)+versandInfo(r)})()}</p>
   <form data-form="rechnung"><div class="grid">
    <label class="f wide">Patient *<select name="patient" required ${ro?"disabled":""}><option value="">– wählen –</option>${DB.patienten.slice().sort((a,b)=>patName(a).localeCompare(patName(b),"de")).map(p=>`<option value="${p.id}" ${r.patient===p.id?"selected":""}>${esc(patName(p))}</option>`).join("")}</select></label>
    <label class="f">Rechnungsdatum<input type="date" name="datum" value="${r.datum}" ${ro?"disabled":""}></label>
    <label class="f">Leistungsdatum<input type="date" name="leistdat" value="${r.leistdat||""}" ${ro?"disabled":""}></label>
-   <label class="f">Zahlungsziel (Tage)<input name="ziel" inputmode="numeric" value="${r.ziel}" ${ro?"disabled":""}></label>
-   <label class="f wide">Hinweistext auf der Rechnung<input name="hinweis" value="${esc(r.hinweis||"")}" ${ro?"disabled":""}></label></div>
+   ${gs?"":`<label class="f">Zahlungsziel (Tage)<input name="ziel" inputmode="numeric" value="${r.ziel}" ${ro?"disabled":""}></label>
+   <label class="f wide">Hinweistext auf der Rechnung<input name="hinweis" value="${esc(r.hinweis||"")}" ${ro?"disabled":""}></label>`}</div>
   <h2>Positionen</h2>
   <div class="card tw" style="padding:6px 10px"><table><thead><tr><th>Leistung</th><th class="r">Menge</th><th class="r">Preis</th><th class="r">Summe</th><th></th></tr></thead><tbody>
   ${r.pos.length?r.pos.map((p,i)=>`<tr><td>${esc(p.bez)}${pnum(p.rabatt)?`<br><small style="color:var(--muted)">Rabatt ${num(pnum(p.rabatt))} %</small>`:""}</td><td class="r">${num(pnum(p.menge)).replace(/,00$/,"")}</td><td class="r">${num(pnum(p.preis))}</td><td class="r">${num(posBrutto(p))}</td><td class="r">${ro?"":`<button class="btn small" type="button" data-act="editPos" data-i="${i}">Ändern</button>`}</td></tr>`).join(""):'<tr><td colspan="5" class="empty">Noch keine Position. Mit „Position hinzufügen“ eine Leistung wählen.</td></tr>'}
-  ${r.pos.length?`<tr class="tot"><td colspan="3">Gesamtbetrag</td><td class="r">${num(s.brutto)}</td><td></td></tr>`:""}</tbody></table></div>
+  ${r.pos.length?`<tr class="tot"><td colspan="3">${gs?"Gutschriftbetrag":"Gesamtbetrag"}</td><td class="r">${num(s.brutto)}</td><td></td></tr>`:""}</tbody></table></div>
   ${ro?"":'<div class="bar"><button class="btn" type="button" data-act="addPos">Position hinzufügen</button></div>'}
-  ${r.storno?'<div class="note">Diese Rechnung ist storniert. Die Nummer bleibt vergeben.</div>':""}
-  ${r.bezahlt?`<div class="note ok">Bezahlt am ${dt(r.bezahlt)}${r.zahlart?" ("+esc(r.zahlart)+")":""}.</div>`:""}
+  ${gs&&r.grund?`<div class="note">Grund: ${esc(r.grund)}</div>`:""}
+  ${legacy?'<div class="note">Diese Rechnung wurde storniert. Die Nummer bleibt vergeben.</div>':""}
+  ${r.storno&&r.stornoRe?`<div class="note">Storniert durch Stornorechnung <a href="#" data-go="rechnung" data-id="${r.stornoRe}">${esc(nrOf(r.stornoRe))}</a>.</div>`:""}
+  ${G.filter(g=>g.id!==r.stornoRe).map(g=>`<div class="note">Gutschrift <a href="#" data-go="rechnung" data-id="${g.id}">${esc(g.nr)}</a> über ${num(sums(g).brutto)} € vom ${dt(g.datum)}.</div>`).join("")}
+  ${gs?`<div class="note">Bezug: <a href="#" data-go="rechnung" data-id="${r.ref}">Rechnung ${esc(r.refNr)}</a> vom ${dt(r.refDatum)}.</div>`:""}
+  ${!r.neu&&!gs&&!legacy&&(Z.length||G.length)?`<h2>Zahlungen</h2><div class="card tw" style="padding:6px 10px"><table><tbody>
+   <tr><td>Rechnungsbetrag</td><td class="r">${num(s.brutto)} €</td><td></td></tr>
+   ${G.map(g=>`<tr><td>Gutschrift ${esc(g.nr)}</td><td class="r">${num(sums(g).brutto)} €</td><td></td></tr>`).join("")}
+   ${Z.map(z=>`<tr><td>${pnum(z.betrag)<0?"Erstattung":"Zahlung"} am ${dt(z.datum)}${z.art?" ("+esc(z.art)+")":""}</td><td class="r">${num(-pnum(z.betrag))} €</td><td class="r"><button class="btn small" type="button" data-act="delZahl" data-id="${z.id}">Entfernen</button></td></tr>`).join("")}
+   <tr class="tot"><td>${rs<-0.004?"Zu erstatten":"Noch offen"}</td><td class="r">${num(Math.abs(rs))} €</td><td></td></tr></tbody></table></div>`:""}
   <div class="bar">${ro?"":'<button class="btn primary" type="submit">Speichern</button>'}
-   ${!r.neu?'<button class="btn" type="button" data-act="beleg">Ansehen / Drucken</button>':""}
-   ${!r.neu&&!r.bezahlt&&!r.storno?'<button class="btn" type="button" data-act="bezahlt">Als bezahlt buchen</button><button class="btn" type="button" data-act="mahnOpen">Zahlungserinnerung / Mahnung</button><button class="btn danger" type="button" data-act="storno">Stornieren</button>':""}
-   ${r.bezahlt&&!r.storno?'<button class="btn" type="button" data-act="unpaid">Zahlung zurücknehmen</button>':""}</div></form>`}
+   ${!r.neu?'<button class="btn" type="button" data-act="beleg">Ansehen / Drucken</button><button class="btn" type="button" data-act="mailRe">Per E-Mail senden</button>':""}
+   ${!r.neu&&!gs&&!legacy&&rs>0.004?`<button class="btn" type="button" data-act="bezahlt">${Z.length?"Weitere Zahlung buchen":"Zahlung buchen"}</button><button class="btn" type="button" data-act="mahnOpen">Zahlungserinnerung / Mahnung</button>`:""}
+   ${!r.neu&&!gs&&!legacy&&rs<-0.004?'<button class="btn" type="button" data-act="erstattung">Erstattung buchen</button>':""}
+   ${!r.neu&&!gs&&!r.storno?'<button class="btn" type="button" data-act="gutschrift">Gutschrift erstellen</button><button class="btn danger" type="button" data-act="storno">Stornieren</button>':""}</div></form>`}
 function posForm(p,i){p=p||{menge:1,rabatt:0};
   const opts=DB.leistungen.filter(l=>l.aktiv).map(l=>`<option value="${l.id}" data-p="${l.preis}" data-m="${l.mwst}" data-u="${esc(l.einheit)}" ${p.lid===l.id?"selected":""}>${esc(l.bez)}</option>`).join("");
   return `<form data-form="pos" data-i="${i??""}"><div class="grid">
@@ -1601,23 +1769,28 @@ function posForm(p,i){p=p||{menge:1,rabatt:0};
   <label class="f">Rabatt %<input name="rabatt" inputmode="decimal" value="${esc(String(p.rabatt??0).replace(".",","))}"></label></div>
   <div class="bar"><button class="btn primary" type="submit">Übernehmen</button>${i!==undefined&&i!==""?'<button class="btn danger" type="button" data-act="delPos" data-i="'+i+'">Entfernen</button>':""}<button class="btn" type="button" data-act="closeSheet">Abbrechen</button></div></form>`}
 function vBeleg(){
-  const r=draft,p=pat(r.patient),P=DB.praxis,s=sums(r);
+  const r=draft,p=pat(r.patient),P=DB.praxis,s=sums(r),gs=isGS(r);
   const mw={};r.pos.forEach(x=>{const k=pnum(x.mwst);mw[k]=(mw[k]||0)+posMwst(x)});
-  return `<div class="bar noprint"><button class="btn small" data-go="rechnung" data-id="${r.id}">‹ Zurück</button><span class="spacer"></span><button class="btn" data-act="copyBeleg">Text kopieren</button><button class="btn primary" data-act="print">Drucken / PDF</button></div>
+  const G=gs?[]:gutschriften(r),Z=gs?[]:zahlungen(r),rs=gs?0:rest(r),titel=gs?(r.voll?"Stornorechnung":"Gutschrift"):"Rechnung",o=gs?DB.rechnungen.find(x=>x.id===r.ref):null;
+  return `<div class="bar noprint"><button class="btn small" data-go="rechnung" data-id="${r.id}">‹ Zurück</button><span class="spacer"></span><button class="btn" data-act="copyBeleg">Text kopieren</button><button class="btn" data-act="mailRe">Per E-Mail senden</button><button class="btn primary" data-act="print">Drucken / PDF</button></div>
   <p class="sub noprint">Drucken: In Safari öffnet sich der Druckdialog. Für eine PDF-Datei im Druckdialog zwei Finger auf der Vorschau auseinanderziehen, dann Teilen und „In Dateien sichern“.</p>
   <div class="paper" id="paper">${P.logo?`<div class="logo-top"><img src="${P.logo}" alt="Logo"></div>`:""}<div class="row2"><div><h3>${esc(P.name)}</h3>${esc(P.inhaber)}<br>${esc(P.strasse)}<br>${esc([P.plz,P.ort].filter(Boolean).join(" "))}<br>${esc(P.telefon)}${P.email?" · "+esc(P.email):""}${P.steuernr?"<br>Steuernr.: "+esc(P.steuernr):""}</div>
-  <div style="text-align:right"><b>Rechnung</b><br>Nr. ${esc(r.nr)}<br>Datum: ${dt(r.datum)}<br>Leistungsdatum: ${dt(r.leistdat)}</div></div>
+  <div style="text-align:right"><b>${titel}</b><br>Nr. ${esc(r.nr)}<br>Datum: ${dt(r.datum)}<br>${gs?`zu Rechnung Nr. ${esc(r.refNr)} vom ${dt(r.refDatum)}`:`Leistungsdatum: ${dt(r.leistdat)}`}</div></div>
   <p style="margin:26px 0 18px">${esc(p?.anrede||"")} ${esc(p?.vorname||"")} ${esc(p?.nachname||"")}<br>${esc(p?.strasse||"")}<br>${esc([p?.plz,p?.ort].filter(Boolean).join(" "))}</p>
   <table><thead><tr><th>Leistung</th><th class="r">Menge</th><th class="r">Einzelpreis</th><th class="r">Betrag</th></tr></thead><tbody>
   ${r.pos.map(x=>`<tr><td>${esc(x.bez)}${pnum(x.rabatt)?`<br><small>abzgl. ${num(pnum(x.rabatt))} % Rabatt</small>`:""}</td><td class="r">${num(pnum(x.menge)).replace(/,00$/,"")}</td><td class="r">${num(pnum(x.preis))} €</td><td class="r">${num(posBrutto(x))} €</td></tr>`).join("")}
   ${P.kleinunternehmer?"":Object.keys(mw).filter(k=>+k>0).map(k=>`<tr><td colspan="3" class="r"><small>enthaltene MwSt ${num(+k)} %</small></td><td class="r"><small>${num(mw[k])} €</small></td></tr>`).join("")}
-  <tr class="tot"><td colspan="3" class="r">Gesamtbetrag</td><td class="r">${num(s.brutto)} €</td></tr></tbody></table>
+  <tr class="tot"><td colspan="3" class="r">${gs?"Gutschriftbetrag":"Gesamtbetrag"}</td><td class="r">${num(s.brutto)} €</td></tr>
+  ${G.map(g=>`<tr><td colspan="3" class="r">Gutschrift Nr. ${esc(g.nr)}</td><td class="r">${num(sums(g).brutto)} €</td></tr>`).join("")}
+  ${Z.map(z=>`<tr><td colspan="3" class="r">${pnum(z.betrag)<0?"Erstattung":"Zahlung"} vom ${dt(z.datum)}${z.art?" ("+esc(z.art)+")":""}</td><td class="r">${num(-pnum(z.betrag))} €</td></tr>`).join("")}
+  ${!gs&&(G.length||Z.length)?`<tr class="tot"><td colspan="3" class="r">${rs<-0.004?"Zu erstatten":"Noch zu zahlen"}</td><td class="r">${num(Math.abs(rs))} €</td></tr>`:""}</tbody></table>
   ${P.kleinunternehmer?'<p><small>Gemäß § 19 UStG wird keine Umsatzsteuer berechnet.</small></p>':'<p><small>Medizinische Fußpflege ist nach § 4 Nr. 14 UStG von der Umsatzsteuer befreit, soweit sie heilberuflich erbracht wird.</small></p>'}
+  ${gs?`${r.grund?`<p>Grund: ${esc(r.grund)}</p>`:""}${o?`<p>${rest(o)<-0.004?"Der Betrag wird Ihnen erstattet.":"Der Betrag wird mit der Rechnung verrechnet."}</p>`:""}`:""}
   ${r.hinweis?`<p>${esc(r.hinweis)}</p>`:""}
-  <div class="payrow"><p>Bitte überweisen Sie den Betrag bis <b>${dt(faellig(r))}</b>${P.iban?` auf das Konto ${esc(P.iban)}${P.bic?" ("+esc(P.bic)+")":""}${P.bank?", "+esc(P.bank):""}`:""}.</p>${girocode(r,s)}</div>
+  ${!gs&&rs>0.004?`<div class="payrow"><p>Bitte überweisen Sie den ${G.length||Z.length?"offenen ":""}Betrag bis <b>${dt(faellig(r))}</b>${P.iban?` auf das Konto ${esc(P.iban)}${P.bic?" ("+esc(P.bic)+")":""}${P.bank?", "+esc(P.bank):""}`:""}.</p>${girocode(r,{brutto:rs})}</div>`:""}
   <p><small>${esc(P.fusszeile||"")}</small></p></div>`}
-function belegText(){const r=draft,p=pat(r.patient),P=DB.praxis,s=sums(r);
-  return [`${P.name} – Rechnung ${r.nr}`,`Datum: ${dt(r.datum)}`,`An: ${patName(p)}`,"",...r.pos.map(x=>`${x.bez}: ${num(pnum(x.menge))} x ${num(pnum(x.preis))} € = ${num(posBrutto(x))} €`),"",`Gesamtbetrag: ${num(s.brutto)} €`,P.kleinunternehmer?"Gemäß § 19 UStG keine Umsatzsteuer.":"",`Zahlbar bis ${dt(faellig(r))}${P.iban?" auf "+P.iban:""}`].join("\n")}
+function belegText(){const r=draft,p=pat(r.patient),P=DB.praxis,s=sums(r),gs=isGS(r),rs=gs?0:rest(r),t=gs?(r.voll?"Stornorechnung":"Gutschrift"):"Rechnung";
+  return [`${P.name} – ${t} ${r.nr}`,`Datum: ${dt(r.datum)}`,gs?`Zu Rechnung ${r.refNr} vom ${dt(r.refDatum)}`:"",`An: ${patName(p)}`,"",...r.pos.map(x=>`${x.bez}: ${num(pnum(x.menge))} x ${num(pnum(x.preis))} € = ${num(posBrutto(x))} €`),"",`${gs?"Gutschriftbetrag":"Gesamtbetrag"}: ${num(s.brutto)} €`,P.kleinunternehmer?"Gemäß § 19 UStG keine Umsatzsteuer.":"",gs?"":(rs>0.004?`Zahlbar bis ${dt(faellig(r))}${P.iban?" auf "+P.iban:""}${gezahlt(r)>0?" (noch offen: "+num(rs)+" €)":""}`:"")].filter(x=>x!=="").join("\n")}
 
 /* ---------- Preise ---------- */
 function vPreise(){const l=DB.leistungen.slice().sort((a,b)=>a.bez.localeCompare(b.bez,"de"));
@@ -1652,12 +1825,12 @@ function ausgForm(a){a=a||{datum:today(),mwst:19};
 
 /* ---------- Auswertung ---------- */
 function auswertung(y){
-  const inc=DB.rechnungen.filter(r=>!r.storno&&r.bezahlt&&r.bezahlt.startsWith(String(y))).sort((a,b)=>a.bezahlt<b.bezahlt?-1:1);
+  const inc=incRows(y);
   const out=DB.ausgaben.filter(a=>a.datum.startsWith(String(y))).sort((a,b)=>a.datum<b.datum?-1:1);
-  const eB=r2(inc.reduce((s,r)=>s+sums(r).brutto,0)),eM=r2(inc.reduce((s,r)=>s+sums(r).mwst,0));
+  const eB=r2(inc.reduce((s,r)=>s+r.brutto,0)),eM=r2(inc.reduce((s,r)=>s+r.mwst,0));
   const aB=r2(out.reduce((s,a)=>s+pnum(a.brutto),0)),aM=r2(out.reduce((s,a)=>s+r2(pnum(a.brutto)*pnum(a.mwst)/(100+pnum(a.mwst))),0));
   const mon=Array.from({length:12},(_,i)=>({m:i+1,e:0,a:0}));
-  inc.forEach(r=>mon[+r.bezahlt.slice(5,7)-1].e+=sums(r).brutto);out.forEach(a=>mon[+a.datum.slice(5,7)-1].a+=pnum(a.brutto));
+  inc.forEach(r=>mon[+r.bezahlt.slice(5,7)-1].e+=r.brutto);out.forEach(a=>mon[+a.datum.slice(5,7)-1].a+=pnum(a.brutto));
   const kat={};out.forEach(a=>kat[a.kat]=(kat[a.kat]||0)+pnum(a.brutto));
   return{inc,out,eB,eM,aB,aM,mon,kat,eN:r2(eB-eM),aN:r2(aB-aM)}}
 function vAuswertung(){const y=ui.year,A=auswertung(y),ku=DB.praxis.kleinunternehmer;
@@ -1673,9 +1846,9 @@ function vAuswertung(){const y=ui.year,A=auswertung(y),ku=DB.praxis.kleinunterne
   <h2>Nach Monat</h2><div class="card tw"><table><thead><tr><th>Monat</th><th class="r">Einnahmen</th><th class="r">Ausgaben</th><th class="r">Saldo</th></tr></thead><tbody>${A.mon.map(m=>`<tr><td>${MN[m.m-1]}</td><td class="r">${num(m.e)}</td><td class="r">${num(m.a)}</td><td class="r">${num(r2(m.e-m.a))}</td></tr>`).join("")}<tr class="tot"><td>Summe</td><td class="r">${num(A.eB)}</td><td class="r">${num(A.aB)}</td><td class="r">${num(r2(A.eB-A.aB))}</td></tr></tbody></table></div>
   <h2>Ausgaben nach Kategorie</h2><div class="card tw"><table><tbody>${Object.keys(A.kat).length?Object.entries(A.kat).map(([k,v])=>`<tr><td>${esc(k)}</td><td class="r">${num(v)}</td></tr>`).join(""):'<tr><td class="empty">Keine Ausgaben.</td></tr>'}</tbody></table></div>
   <h2>Export für den Steuerberater</h2><div class="card"><p class="sub" style="margin-top:0">Tabellen im CSV-Format (öffnen mit Excel oder Numbers). Sie enthalten keine Patientennamen.</p><div class="bar" style="margin:0"><button class="btn" data-act="csvEin">Einnahmen ${y}</button><button class="btn" data-act="csvAus">Ausgaben ${y}</button><button class="btn" data-act="csvKasseJ">Kassenbuch ${y}</button><button class="btn" data-act="csvAusw">Alles zusammen</button></div></div>
-  <h2>Einzelnachweis Einnahmen</h2><div class="card tw"><table><thead><tr><th>Bezahlt am</th><th>Rechnung</th><th>Zahlart</th><th class="r">Betrag</th></tr></thead><tbody>${A.inc.map(r=>`<tr><td>${dt(r.bezahlt)}</td><td>${esc(r.nr)}</td><td>${esc(r.zahlart||"")}</td><td class="r">${num(sums(r).brutto)}</td></tr>`).join("")||'<tr><td colspan="4" class="empty">Keine Einnahmen.</td></tr>'}</tbody></table></div>`}
+  <h2>Einzelnachweis Einnahmen</h2><div class="card tw"><table><thead><tr><th>Bezahlt am</th><th>Rechnung</th><th>Zahlart</th><th class="r">Betrag</th></tr></thead><tbody>${A.inc.map(r=>`<tr><td>${dt(r.bezahlt)}</td><td>${esc(r.nr)}</td><td>${esc(r.zahlart||"")}</td><td class="r">${num(r.brutto)}</td></tr>`).join("")||'<tr><td colspan="4" class="empty">Keine Einnahmen.</td></tr>'}</tbody></table></div>`}
 function csvAusw(){const A=auswertung(ui.year);const rows=[["Typ","Datum","Beleg","Beschreibung","Kategorie","Brutto"]];
-  A.inc.forEach(r=>rows.push(["Einnahme",r.bezahlt,r.nr,"Rechnung",r.zahlart||"",num(sums(r).brutto)]));
+  A.inc.forEach(r=>rows.push(["Einnahme",r.bezahlt,r.nr,r.brutto<0?"Erstattung":"Rechnung",r.zahlart||"",num(r.brutto)]));
   A.out.forEach(a=>rows.push(["Ausgabe",a.datum,a.beleg||"",a.beschr||"",a.kat,num(pnum(a.brutto))]));
   return rows.map(r=>r.map(c=>'"'+String(c).replace(/"/g,'""')+'"').join(";")).join("\n")}
 
@@ -1695,6 +1868,7 @@ function vEinst(){const P=DB.praxis,f=(l,n,x="")=>`<label class="f ${x}">${l}<in
   <div class="bar" style="margin-bottom:0"><button class="btn primary" data-act="backup">Sicherung erstellen</button><button class="btn" data-act="restore">Sicherung einspielen</button></div></div>
   <h2>Zwei Geräte abgleichen</h2><div class="card"><div class="note">Sie möchten die Praxis auf zwei Geräten führen, zum Beispiel iPad und iMac? Erstellen Sie auf einem Gerät eine <b>Abgleichsdatei</b> (verschlüsselt), schicken Sie sie per AirDrop, iCloud Drive oder E-Mail an das andere Gerät und lesen Sie sie dort ein. Neue und geänderte Einträge werden zusammengeführt, nichts wird überschrieben, was neuer ist. Wiederholen Sie das in beide Richtungen, bevor Sie auf dem anderen Gerät weiterarbeiten.${DB.lastSyncOut?`<br>Zuletzt erstellt: ${new Date(DB.lastSyncOut).toLocaleString("de-DE")}`:""}${DB.lastSyncIn?`<br>Zuletzt eingelesen: ${new Date(DB.lastSyncIn).toLocaleString("de-DE")}`:""}</div>
   <div class="bar" style="margin-bottom:0"><button class="btn primary" data-act="syncOut">Abgleichsdatei erstellen</button><button class="btn" data-act="syncIn">Abgleichsdatei einlesen</button></div></div>
+  <h2>Aufbewahrung und Löschen</h2><div class="card"><p class="sub" style="margin-top:0">Rechnungen, Patientenunterlagen und Nachweise müssen für eine gesetzliche Frist aufbewahrt werden. Danach sollten sie gelöscht werden. Die App zeigt Ihnen, was fällig ist.</p><div class="bar" style="margin-bottom:0"><button class="btn primary" data-act="fristen">Fristen prüfen</button></div></div>
   <h2>Alle Daten löschen</h2><div class="bar"><button class="btn danger" data-act="wipe">Alle Daten löschen</button></div>`}
 
 /* ---------- Sheets ---------- */
@@ -1712,7 +1886,7 @@ function qrSvg(t){try{const Q=window.__QR,b=unescape(encodeURIComponent(t));let 
   if(!q)return"";const n=q.getModuleCount(),z=4;let d="";for(let r=0;r<n;r++)for(let c=0;c<n;c++)if(q.isDark(r,c))d+=`M${c+z},${r+z}h1v1h-1z`;
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${n+2*z} ${n+2*z}" width="132" height="132" shape-rendering="crispEdges" role="img" aria-label="GiroCode"><rect width="100%" height="100%" fill="#fff"/><path d="${d}" fill="#000"/></svg>`}catch(_){return""}}
 function epcText(r,s){const P=DB.praxis,iban=(P.iban||"").replace(/\s+/g,"").toUpperCase();
-  if(!/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/.test(iban)||r.bezahlt||r.storno||s.brutto<=0)return"";
+  if(!/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/.test(iban)||s.brutto<=0.004)return"";
   const bic=(P.bic||"").replace(/\s+/g,"").toUpperCase(),name=(P.kontoinhaber||P.inhaber||P.name||"").slice(0,70);
   return ["BCD","002","1","SCT",bic,name,iban,"EUR"+s.brutto.toFixed(2),"","","Rechnung "+r.nr].join("\n")}
 function girocode(r,s){const t=epcText(r,s);if(!t)return"";const svg=qrSvg(t);return svg?`<div class="giro">${svg}<small>GiroCode: mit der Banking-App scannen</small></div>`:""}
@@ -1784,8 +1958,9 @@ function hinweise(){const h=[],low=DB.artikel.filter(a=>pnum(a.min)>0&&pnum(a.be
   if(low.length)h.push(`<div class="note" data-go="lager" style="cursor:pointer"><b>Nachbestellen:</b> ${low.map(a=>esc(a.bez)).join(", ")}</div>`);
   const w=DB.geraete.filter(g=>{const f=wartungFaellig(g);return f&&f<=addDays(today(),14)});
   if(w.length)h.push(`<div class="note" data-go="geraete" style="cursor:pointer"><b>Wartung fällig:</b> ${w.map(g=>esc(g.bez)+" ("+dt(wartungFaellig(g))+")").join(", ")}</div>`);
-  const ue=DB.rechnungen.filter(r=>!r.storno&&!r.bezahlt&&faellig(r)<today());
-  if(ue.length)h.unshift(`<div class="note" data-go="rechnungen" style="cursor:pointer"><b>Überfällig:</b> ${ue.length} Rechnung${ue.length>1?"en":""} über ${eur(r2(ue.reduce((t,r)=>t+sums(r).brutto,0)))}. Zum Erinnern oder Mahnen die Rechnung öffnen.</div>`);
+  const ue=DB.rechnungen.filter(r=>rest(r)>0.004&&faellig(r)<today());
+  if(ue.length)h.unshift(`<div class="note" data-go="rechnungen" style="cursor:pointer"><b>Überfällig:</b> ${ue.length} Rechnung${ue.length>1?"en":""} über ${eur(r2(ue.reduce((t,r)=>t+rest(r),0)))}. Zum Erinnern oder Mahnen die Rechnung öffnen.</div>`);
+  const fa=fristAnz();if(fa&&!(DB.fristSnooze>Date.now()))h.push(`<div class="note"><b>Aufbewahrungsfristen:</b> ${fa} Eintr${fa===1?"ag kann":"äge können"} nach Ablauf der Frist gelöscht werden. <button class="btn small primary" style="margin-left:8px" data-act="fristen">Prüfen</button><button class="btn small" data-act="fristLater">Später</button></div>`);
   const bk=DB.praxis.bkDays??7;
   if(bk>0&&(DB.patienten.length||DB.rechnungen.length)){const age=DB.lastBackup?Math.floor((Date.now()-DB.lastBackup)/864e5):null;
     if(age===null||age>=bk)h.unshift(`<div class="note"><b>Sicherung fällig:</b> ${age===null?"Es wurde noch keine Sicherung erstellt.":"Die letzte Sicherung ist "+age+" Tag"+(age===1?"":"e")+" alt."} <button class="btn small primary" style="margin-left:8px" data-act="backup">Jetzt sichern</button></div>`)}
@@ -1889,7 +2064,7 @@ function vHygDruck(){const y=ui.year,P=DB.praxis,l=DB.hygiene.filter(h=>h.datum.
 
 /* ---------- v5: Kassenbuch ---------- */
 const KASSE_ART=[["ausgabe","Barausgabe (Betriebsausgabe)",-1],["einlage","Privateinlage",1],["entnahme","Privatentnahme",-1],["bank_ein","Einzahlung auf Bankkonto",-1],["bank_aus","Abhebung vom Bankkonto",1]];
-function kasseLines(){const L=[];DB.rechnungen.filter(r=>r.bezahlt&&!r.storno&&r.zahlart==="Bar").forEach(r=>L.push({datum:r.bezahlt,text:"Rechnung "+r.nr+" · "+patName(pat(r.patient)),betrag:sums(r).brutto,auto:true,rid:r.id,beleg:r.nr}));
+function kasseLines(){const L=[];DB.rechnungen.forEach(r=>{if(isGS(r))return;zahlungen(r).filter(z=>z.art==="Bar").forEach(z=>L.push({datum:z.datum,text:(pnum(z.betrag)<0?"Erstattung ":"Rechnung ")+r.nr+" · "+patName(pat(r.patient)),betrag:pnum(z.betrag),auto:true,rid:r.id,beleg:r.nr}))});
   DB.kasse.forEach(k=>{const a=KASSE_ART.find(x=>x[0]===k.art);L.push({datum:k.datum,text:(a?a[1]:k.art)+(k.text?": "+k.text:""),betrag:r2(pnum(k.betrag)*(a?a[2]:1)),id:k.id,beleg:k.beleg||""})});
   return L.sort((a,b)=>a.datum<b.datum?-1:a.datum>b.datum?1:0)}
 function kasseRun(von,bis){const all=kasseLines();let s=pnum(DB.praxis.kasseAnfang);all.filter(l=>l.datum<von).forEach(l=>{s=r2(s+l.betrag)});const start=s;
@@ -1917,7 +2092,7 @@ function chartMon(mon){const W=640,H=250,L=52,R=8,T=10,B=28,pw=W-L-R,ph=H-T-B,mx
   const gw=pw/12,bw=Math.min(14,gw*.34),bar=(x,v,c,tt)=>{if(v<=0)return"";const h=Math.max(2,(v/top)*ph),r=Math.min(4,h/2,bw/2),y0=T+ph;return `<path d="M${x},${y0}v${-(h-r)}a${r},${r} 0 0 1 ${r},${-r}h${bw-2*r}a${r},${r} 0 0 1 ${r},${r}v${h-r}z" fill="${c}"><title>${tt}</title></path>`};
   mon.forEach((m,i)=>{const cx=L+gw*i+gw/2;g+=bar(cx-bw-1,m.e,"var(--s1)",`${MON[i]}: Einnahmen ${num(m.e)} €`)+bar(cx+1,m.a,"var(--s2)",`${MON[i]}: Ausgaben ${num(m.a)} €`)+`<text x="${cx}" y="${H-8}" text-anchor="middle" font-size="11" fill="var(--muted)">${MON[i]}</text>`});
   return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Einnahmen und Ausgaben je Monat">${g}</svg>`}
-function csvEin(y){const A=auswertung(y),rows=[["Bezahlt am","Rechnungsnr.","Rechnungsdatum","Zahlart","Netto","MwSt","Brutto"]];A.inc.forEach(r=>{const s=sums(r);rows.push([r.bezahlt,r.nr,r.datum,r.zahlart||"",num(s.netto),num(s.mwst),num(s.brutto)])});return rows}
+function csvEin(y){const A=auswertung(y),rows=[["Bezahlt am","Rechnungsnr.","Rechnungsdatum","Zahlart","Netto","MwSt","Brutto"]];A.inc.forEach(r=>{rows.push([r.bezahlt,r.nr,r.datum,r.zahlart||"",num(r.netto),num(r.mwst),num(r.brutto)])});return rows}
 function csvAus(y){const A=auswertung(y),rows=[["Datum","Beleg-Nr.","Beschreibung","Lieferant","Kategorie","Netto","MwSt-Satz %","Vorsteuer","Brutto"]];A.out.forEach(a=>{const b=pnum(a.brutto),m=r2(b*pnum(a.mwst)/(100+pnum(a.mwst)));rows.push([a.datum,a.beleg||"",a.beschr||"",a.lief||"",a.kat,num(r2(b-m)),num(pnum(a.mwst)),num(m),num(b)])});return rows}
 function csvKasse(von,bis){const R=kasseRun(von,bis),rows=[["Datum","Text","Beleg","Betrag","Saldo"],["","Anfangsbestand","",""  ,num(R.start)]];R.lines.forEach(l=>rows.push([l.datum,(l.auto?l.text.replace(/ · .*$/," (Rechnung)"):l.text),l.beleg,num(l.betrag),num(l.saldo)]));rows.push(["","Endbestand","","",num(R.end)]);return rows}
 
@@ -1959,7 +2134,7 @@ function mahnAbs(r,p,s){const m=mf,fr=dt(addDays(m.datum,+m.frist||0)),bet=num(s
   else a=[`leider ist die Rechnung ${r.nr} vom ${rd} über ${bet} trotz Zahlungserinnerung und Mahnung weiterhin offen.`,`Wir fordern Sie letztmalig auf, den Gesamtbetrag von ${tot}${gz} bis zum ${fr} zu überweisen. Andernfalls behalten wir uns vor, die Forderung gerichtlich geltend zu machen. Die dadurch entstehenden weiteren Kosten gehen zu Ihren Lasten.`];
   return{anr,a,tot,fr,geb}}
 function vMahnung(){const r=draft;if(!r||r.neu)return"<p>Keine Rechnung geöffnet.</p>";if(!mf.datum)mf.datum=today();
-  const p=pat(r.patient),P=DB.praxis,s=sums(r),M=mahnAbs(r,p,s),sel=(k,l)=>`<option value="${k}" ${mf.stufe===k?"selected":""}>${l}</option>`;
+  const p=pat(r.patient),P=DB.praxis,s={brutto:rest(r)},M=mahnAbs(r,p,s),sel=(k,l)=>`<option value="${k}" ${mf.stufe===k?"selected":""}>${l}</option>`;
   const hist=(r.mahn||[]).map(h=>`${MSTUFE[h.stufe]} am ${dt(h.datum)}`).join("; ");
   return `<div class="noprint"><div class="bar"><button class="btn small" data-go="rechnung" data-id="${r.id}">‹ Zurück zur Rechnung</button></div><h1>Zahlungserinnerung / Mahnung</h1>${hist?`<p class="sub">Bisher: ${esc(hist)}</p>`:""}
   <div class="card"><div class="grid"><label class="f wide">Art<select data-mf="stufe">${MSTUFE.map((l,i)=>sel(i,l)).join("")}</select></label>
@@ -2004,7 +2179,7 @@ document.addEventListener("click",async e=>{
   case"csvFahrtJ":csvOut(`Fahrtenbuch-${ui.fm.slice(0,4)}.csv`,csvFahrt(ui.fm.slice(0,4)+"-01-01",ui.fm.slice(0,4)+"-12-31"));break;
   case"mahnOpen":{if(!(await saveDraftFromForm()))break;const n=(draft.mahn||[]).length;mf={stufe:Math.min(n,2),datum:today(),frist:7,gebuehr:0};nav("mahnung");break}
   case"mahnSave":mutate(d=>{const x=d.rechnungen.find(z=>z.id===draft.id);x.mahn=x.mahn||[];x.mahn.push({stufe:mf.stufe,datum:mf.datum,gebuehr:pnum(mf.gebuehr),frist:+mf.frist||0});draft.mahn=x.mahn.slice()});render();toast("Vermerkt: "+MSTUFE[mf.stufe]);break;
-  case"mahnCopy":{const p=pat(draft.patient),M=mahnAbs(draft,p,sums(draft));copy([MSTUFE[mf.stufe]+" – Rechnung "+draft.nr,"",M.anr,"",...M.a,"","Zu zahlen: "+M.tot+" bis "+M.fr,DB.praxis.iban?"IBAN: "+DB.praxis.iban:"","","Mit freundlichen Grüßen",DB.praxis.inhaber||DB.praxis.name].join("\n"));break}
+  case"mahnCopy":{const p=pat(draft.patient),M=mahnAbs(draft,p,{brutto:rest(draft)});copy([MSTUFE[mf.stufe]+" – Rechnung "+draft.nr,"",M.anr,"",...M.a,"","Zu zahlen: "+M.tot+" bis "+M.fr,DB.praxis.iban?"IBAN: "+DB.praxis.iban:"","","Mit freundlichen Grüßen",DB.praxis.inhaber||DB.praxis.name].join("\n"));break}
   case"editAnam":sheet(anamForm(pat(id)),"Anamnese");break;
   case"einwNeu":confirmBox("Die vorhandene Unterschrift löschen und neu unterschreiben lassen?","Neu unterschreiben",()=>{mutate(d=>{delete d.patienten.find(p=>p.id===id).einw});render()});break;
   case"sigClear":initSig();break;
@@ -2062,9 +2237,23 @@ document.addEventListener("click",async e=>{
   case"beleg":if(!(await saveDraftFromForm()))break;nav("beleg");break;
   case"print":try{window.print()}catch(_){}toast("Falls kein Druckdialog erscheint: Safari-Menü „Teilen“ → „Drucken“");break;
   case"copyBeleg":copy(belegText());break;
-  case"bezahlt":sheet(`<form data-form="paid"><div class="grid"><label class="f">Bezahlt am<input type="date" name="datum" value="${today()}" required></label><label class="f">Zahlungsart<select name="art">${["Überweisung","Bar","EC-Karte","PayPal"].map(o=>`<option>${o}</option>`).join("")}</select></label></div><div class="bar"><button class="btn primary" type="submit">Buchen</button><button class="btn" type="button" data-act="closeSheet">Abbrechen</button></div></form>`,"Zahlung buchen");break;
-  case"unpaid":draft.bezahlt="";draft.zahlart="";persistDraft();render();break;
-  case"storno":confirmBox("Rechnung stornieren? Sie zählt dann nicht mehr als Einnahme, die Nummer bleibt vergeben.","Stornieren",()=>{draft.storno=true;persistDraft();render()});break;
+  case"bezahlt":zahlSheet(false);break;
+  case"erstattung":zahlSheet(true);break;
+  case"delZahl":confirmBox("Diese Zahlung entfernen?","Entfernen",()=>{const zz=zahlungenRaw(draft).filter(z=>z.id!==id);draft.zahlungen=zz;syncPaid(draft);persistDraft();render();toast("Zahlung entfernt")});break;
+  case"storno":gsSheet(true);break;
+  case"gutschrift":gsSheet(false);break;
+  case"mailRe":mailSheet();break;
+  case"mailPdf":{const to=$("#mTo").value.trim(),sub=$("#mSub").value,txt=$("#mTxt").value;toast("PDF wird erstellt …");const res=await sharePdf(draft,sub,txt);if(res==="abort"){break}
+    if(res==="download"){location.href="mailto:"+encodeURIComponent(to)+"?subject="+encodeURIComponent(sub)+"&body="+encodeURIComponent(txt+"\n\n(Bitte die heruntergeladene PDF-Datei anhängen.)")}
+    markVersand(draft,to);closeSheet();render();toast("Als versendet vermerkt");break}
+  case"mailOnly":{const to=$("#mTo").value.trim(),sub=$("#mSub").value,txt=$("#mTxt").value;location.href="mailto:"+encodeURIComponent(to)+"?subject="+encodeURIComponent(sub)+"&body="+encodeURIComponent(txt);break}
+  case"pdfOnly":{const res=await sharePdf(draft,$("#mSub").value,"");if(res!=="abort"){closeSheet();toast("PDF bereit")}break}
+  case"fristen":nav("fristen");break;
+  case"fristLater":DB.fristSnooze=Date.now()+30*864e5;save();render();break;
+  case"exportJahr":{const y=+id;download(`Einnahmen-${y}.csv`,"\uFEFF"+csvEin(y).map(r=>r.map(c=>'"'+String(c).replace(/"/g,'""')+'"').join(";")).join("\n"),"text/csv");break}
+  case"delJahr":confirmBox(`Alle Buchungen des Jahres ${id} löschen (Rechnungen und Gutschriften, Ausgaben, Kassenbuch, Fahrten)? Das kann nicht rückgängig gemacht werden. Haben Sie die Daten gesichert und dem Steuerberater übergeben?`,"Jahr löschen",()=>{const y=+id;mutate(d=>{d.rechnungen=d.rechnungen.filter(x=>yOf(x.datum)!==y);d.ausgaben=d.ausgaben.filter(x=>yOf(x.datum)!==y);d.kasse=d.kasse.filter(x=>yOf(x.datum)!==y);d.fahrten=d.fahrten.filter(x=>yOf(x.datum)!==y)});render();toast("Gelöscht")});break;
+  case"delPatFrist":confirmBox("Patientenakte mit Anamnese, Einwilligung, Befunden, Fotos, Behandlungen und Terminen endgültig löschen?","Akte löschen",()=>{mutate(d=>{d.patienten=d.patienten.filter(p=>p.id!==id);d.behandlungen=d.behandlungen.filter(b=>b.patient!==id);d.termine=d.termine.filter(t=>t.patient!==id);d.befunde=d.befunde.filter(b=>b.patient!==id)});render();toast("Gelöscht")});break;
+  case"delHygJahr":confirmBox(`Hygienenachweise des Jahres ${id} löschen?`,"Löschen",()=>{mutate(d=>{d.hygiene=d.hygiene.filter(h=>yOf(h.datum)!==+id)});render();toast("Gelöscht")});break;
   case"neuLeist":sheet(leistForm(),"Neue Leistung");break;
   case"editLeist":sheet(leistForm(leist(id)),"Leistung bearbeiten");break;
   case"delLeist":confirmBox("Leistung löschen? Bereits geschriebene Rechnungen behalten ihre Positionen.","Löschen",()=>{mutate(d=>d.leistungen=d.leistungen.filter(l=>l.id!==id));render()});break;
@@ -2113,7 +2302,7 @@ document.addEventListener("change",async e=>{
   if(e.target.id==="posL"){const o=e.target.selectedOptions[0];if(o&&o.value){$("#posB").value=o.textContent;$("#posP").value=String(o.dataset.p).replace(".",",");$("#posM").value=String(o.dataset.m).replace(".",",")}}
 });
 function persistDraft(){const r=JSON.parse(JSON.stringify(draft));delete r.neu;mutate(d=>{const i=d.rechnungen.findIndex(x=>x.id===r.id);if(i>=0)d.rechnungen[i]=r;else d.rechnungen.push(r)})}
-async function saveDraftFromForm(){const f=$('form[data-form="rechnung"]');if(!f||draft.bezahlt||draft.storno)return true;if(!f.reportValidity())return false;readRechnung(f);return commitRechnung()}
+async function saveDraftFromForm(){const f=$('form[data-form="rechnung"]');if(!f||lockedR(draft))return true;if(!f.reportValidity())return false;readRechnung(f);return commitRechnung()}
 function readRechnung(f){const d=new FormData(f);if(d.has("patient"))draft.patient=d.get("patient")||draft.patient;if(d.get("datum"))draft.datum=d.get("datum");if(d.has("leistdat"))draft.leistdat=d.get("leistdat")||draft.leistdat;if(d.has("ziel"))draft.ziel=Math.max(0,parseInt(d.get("ziel"))||0);if(d.has("hinweis"))draft.hinweis=d.get("hinweis")||""}
 function commitRechnung(){if(!draft.patient){toast("Bitte einen Patienten wählen");return false}if(!draft.pos.length){toast("Bitte mindestens eine Position hinzufügen");return false}
   if(draft.neu){draft.nr=naechsteNr(draft.datum.slice(0,4));}
@@ -2148,7 +2337,16 @@ document.addEventListener("submit",async e=>{e.preventDefault();const f=e.target
   if(k==="ausg"){const id=f.dataset.id;mutate(db=>{const o={datum:d.datum,beleg:d.beleg,beschr:d.beschr,lief:d.lief,kat:d.kat,brutto:pnum(d.brutto),mwst:pnum(d.mwst)};if(id)Object.assign(db.ausgaben.find(a=>a.id===id),o);else{o.id=uid();db.ausgaben.push(o)}});closeSheet();render();toast("Gespeichert")}
   if(k==="pos"){const i=f.dataset.i;const o={lid:d.lid,bez:d.bez.trim(),menge:pnum(d.menge),preis:pnum(d.preis),mwst:pnum(d.mwst),rabatt:pnum(d.rabatt)};const rf=$('form[data-form="rechnung"]');if(rf)readRechnung(rf);if(i!==""&&i!==undefined)draft.pos[+i]=o;else draft.pos.push(o);closeSheet();render()}
   if(k==="rechnung"){readRechnung(f);if(commitRechnung()){render();toast("Gespeichert, Rechnung "+draft.nr)}}
-  if(k==="paid"){draft.bezahlt=d.datum;draft.zahlart=d.art;closeSheet();if(!draft.neu)persistDraft();render();toast("Zahlung gebucht")}
+  if(k==="paid"){const erst=f.dataset.modus==="erst",rs=rest(draft),b=pnum(d.betrag);
+    if(!(b>0)){toast("Bitte einen Betrag eingeben");return}
+    if(!erst&&b>rs+0.004){toast("Der Betrag ist höher als der offene Betrag ("+num(rs)+" €)");return}
+    if(erst&&b>-rs+0.004){toast("Der Betrag ist höher als der Erstattungsbetrag ("+num(-rs)+" €)");return}
+    const zz=zahlungenRaw(draft).map(z=>({...z}));zz.push({id:uid(),datum:d.datum,betrag:erst?-b:b,art:d.art});draft.zahlungen=zz;syncPaid(draft);closeSheet();if(!draft.neu)persistDraft();render();toast(erst?"Erstattung gebucht":"Zahlung gebucht")}
+  if(k==="gs"){const voll=f.dataset.voll==="1",sel=draft.pos.map((_,i)=>i).filter(i=>voll||d["p"+i]);
+    if(!sel.length){toast("Bitte mindestens eine Position wählen");return}
+    const g=makeGutschrift(draft,sel,voll,(d.grund||"").trim());if(voll){draft.storno=true;draft.stornoRe=g.id}
+    closeSheet();draft=JSON.parse(JSON.stringify(DB.rechnungen.find(x=>x.id===g.id)));draft.neu=false;nav("rechnung",g.id);toast((voll?"Stornorechnung ":"Gutschrift ")+g.nr+" erstellt")}
+  if(k==="fristen"){mutate(db=>{db.praxis.fristRech=Math.max(1,parseInt(d.rech)||8);db.praxis.fristPat=Math.max(1,parseInt(d.pat)||10);db.praxis.fristHyg=Math.max(1,parseInt(d.hyg)||5)});render();toast("Fristen gespeichert")}
   if(k==="praxis"){mutate(db=>{["name","inhaber","strasse","plz","ort","telefon","email","steuernr","bank","iban","bic","kontoinhaber","fusszeile"].forEach(n=>db.praxis[n]=d[n]||"");db.praxis.einwText=(d.einwText||"").trim()===EINW_TEXT?"":(d.einwText||"").trim();db.praxis.ziel=parseInt(d.ziel)||14;db.praxis.kleinunternehmer=!!d.kleinunternehmer});render();toast("Gespeichert")}
   if(k==="pin"){const h=await hash(d.pin);mutate(db=>db.praxis.pinHash=h);closeSheet();render();toast("Code festgelegt")}
 });
