@@ -1398,7 +1398,7 @@ const praxisHash=p=>{const{_u,_h,pinHash,bkDays,...r}=p;return hstr(JSON.stringi
 function stampDB(){
   if(!DB||!DB.praxis)return;const now=Date.now(),first=!DB._sv;
   DB._tomb=DB._tomb||{};DB._ids=DB._ids||{};
-  COLLS.forEach(c=>{DB[c]=DB[c]||[];const seen=new Set();
+  COLLS.forEach(c=>{DB[c]=DB[c]||[];const seen=new Set();if(c==="ausgaben")DB[c].forEach(a=>{if(!a.datum||typeof a.datum!=="string")a.datum=today()});
     DB[c].forEach(it=>{if(!it.id)it.id=uid();seen.add(it.id);const h=itemHash(it);
       if(first){if(!it._h){it._h=h;it._u=it._u||1}}else if(it._h!==h){it._h=h;it._u=now}});
     if(!first)(DB._ids[c]||[]).forEach(id=>{if(!seen.has(id))DB._tomb[c+":"+id]=now});
@@ -1842,7 +1842,7 @@ function auswertung(y){
   const eB=r2(inc.reduce((s,r)=>s+r.brutto,0)),eM=r2(inc.reduce((s,r)=>s+r.mwst,0));
   const aB=r2(out.reduce((s,a)=>s+pnum(a.brutto),0)),aM=r2(out.reduce((s,a)=>s+r2(pnum(a.brutto)*pnum(a.mwst)/(100+pnum(a.mwst))),0));
   const mon=Array.from({length:12},(_,i)=>({m:i+1,e:0,a:0}));
-  inc.forEach(r=>mon[+r.bezahlt.slice(5,7)-1].e+=r.brutto);out.forEach(a=>mon[+a.datum.slice(5,7)-1].a+=pnum(a.brutto));
+  inc.forEach(r=>mon[+r.bezahlt.slice(5,7)-1].e+=r.brutto);out.forEach(a=>(mon[+String(a.datum||"").slice(5,7)-1]||{}).a+=pnum(a.brutto));
   const kat={};out.forEach(a=>kat[a.kat]=(kat[a.kat]||0)+pnum(a.brutto));
   return{inc,out,eB,eM,aB,aM,mon,kat,eN:r2(eB-eM),aN:r2(aB-aM)}}
 function vAuswertung(){const y=ui.year,A=auswertung(y),ku=DB.praxis.kleinunternehmer;
@@ -2010,7 +2010,7 @@ const liefList=()=>`<datalist id="liefL">${DB.lieferanten.map(l=>`<option value=
 function vLieferanten(){const y=String(new Date().getFullYear()),l=DB.lieferanten.slice().sort((a,b)=>a.name.localeCompare(b.name,"de"));
   return `<div class="bar"><button class="btn small" data-go="ausgaben">‹ Ausgaben</button></div><h1>Lieferanten</h1><p class="sub">Einkäufe werden über den Namen mit den Ausgaben verknüpft.</p>
   <div class="bar"><button class="btn primary" data-act="neuLief">Neuer Lieferant</button></div>
-  <div class="list">${l.length?l.map(x=>{const e=DB.ausgaben.filter(a=>a.lief===x.name&&a.datum.startsWith(y));const sum=r2(e.reduce((t,a)=>t+pnum(a.brutto),0));
+  <div class="list">${l.length?l.map(x=>{const e=DB.ausgaben.filter(a=>a.lief===x.name&&String(a.datum||"").startsWith(y));const sum=r2(e.reduce((t,a)=>t+pnum(a.brutto),0));
    return `<div class="row" tabindex="0" data-act="editLief" data-id="${x.id}"><div class="main"><div class="t">${esc(x.name)}</div><div class="s">${esc([x.kontakt,x.tel,x.email].filter(Boolean).join(" · "))||"Keine Kontaktdaten"}${x.kundennr?" · Kd.-Nr. "+esc(x.kundennr):""}</div>${x.tel||x.email?`<div class="acts">${x.tel?`<a class="btn small" href="tel:${esc(x.tel.replace(/[^\d+]/g,""))}">Anrufen</a>`:""}${x.email?`<a class="btn small" href="mailto:${esc(x.email)}">E-Mail</a>`:""}</div>`:""}</div><div class="amt">${eur(sum)}<div class="s" style="font-weight:400">${y}, ${e.length} Beleg${e.length===1?"":"e"}</div></div></div>`}).join(""):'<div class="empty">Noch keine Lieferanten.</div>'}</div>`}
 function liefForm(x){x=x||{};const f=(l,n,t="text")=>`<label class="f">${l}<input name="${n}" type="${t}" value="${esc(x[n]||"")}"></label>`;
   return `<form data-form="lief" data-id="${x.id||""}"><div class="grid">${f("Name *","name")}${f("Ansprechpartner","kontakt")}${f("Telefon","tel","tel")}${f("E-Mail","email","email")}${f("Kundennummer","kundennr")}<label class="f wide">Notiz<textarea name="notiz">${esc(x.notiz||"")}</textarea></label></div>
@@ -2327,7 +2327,8 @@ function readRechnung(f){const d=new FormData(f);if(d.has("patient"))draft.patie
 function commitRechnung(){if(!draft.patient){toast("Bitte einen Patienten wählen");return false}if(!draft.pos.length){toast("Bitte mindestens eine Position hinzufügen");return false}
   if(draft.neu){draft.nr=naechsteNr(draft.datum.slice(0,4));}
   const beh=draft.beh||[];persistDraft();if(draft.neu){mutate(d=>d.behandlungen.forEach(b=>{if(beh.includes(b.id))b.rechnung=draft.id}));draft.neu=false}return true}
-document.addEventListener("submit",async e=>{e.preventDefault();const f=e.target,k=f.dataset.form,d=Object.fromEntries(new FormData(f));
+window.addEventListener("error",e=>{try{toast("Fehler: "+(e.message||"unbekannt")+" (Zeile "+e.lineno+")")}catch(_){}});window.addEventListener("unhandledrejection",e=>{try{toast("Fehler: "+((e.reason&&e.reason.message)||e.reason||"unbekannt"))}catch(_){}});
+document.addEventListener("submit",async e=>{e.preventDefault();const f=e.target,k=f.dataset.form,d=Object.fromEntries([...new FormData(f)].filter(([n,v])=>!(v instanceof File)));
   if(k==="patient"){const id=f.dataset.id;mutate(db=>{const o={anrede:d.anrede,vorname:d.vorname.trim(),nachname:d.nachname.trim(),geb:d.geb,strasse:d.strasse,plz:d.plz,ort:d.ort,telefon:d.telefon,email:d.email,kasse:d.kasse,hinweis:d.hinweis,diabetes:!!d.diabetes,dsgvo:!!d.dsgvo};
     if(id){Object.assign(db.patienten.find(p=>p.id===id),o)}else{o.id=uid();db.patienten.push(o);ui.id=o.id}});closeSheet();if(id)render();else nav("patient",ui.id);toast("Gespeichert")}
   if(k==="fahrt"){const id=f.dataset.id;let km=pnum(d.km);if(!d.km&&pnum(d.tachoE)>pnum(d.tachoA))km=r2(pnum(d.tachoE)-pnum(d.tachoA));
