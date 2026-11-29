@@ -111,6 +111,7 @@ a.btn{text-decoration:none;color:inherit}
 .chip input:focus-visible+span{outline:3px solid var(--accent);outline-offset:2px}
 .thumbs{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:10px;margin-bottom:10px}
 .th{position:relative;display:flex;flex-direction:column;gap:4px}
+.pdfth{aspect-ratio:1;border-radius:10px;border:1px solid var(--line);background:var(--bg);display:flex;flex-direction:column;align-items:center;justify-content:center;font-weight:700;cursor:pointer;padding:6px;text-align:center}.pdfth small{font-weight:400;color:var(--muted);font-size:11px;word-break:break-all;margin-top:4px;max-height:3.4em;overflow:hidden}
 .th img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:10px;cursor:zoom-in;border:1px solid var(--line)}
 .th select{min-height:38px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
 .th .x{position:absolute;top:4px;right:4px;width:34px;height:34px;border-radius:99px;border:0;background:rgba(0,0,0,.65);color:#fff;cursor:pointer}
@@ -1811,16 +1812,27 @@ const KAT=["Material / Verbrauch","Fahrzeug / Fahrtkosten","Instrumente / Gerät
 function vAusgaben(){const l=DB.ausgaben.slice().sort((a,b)=>a.datum<b.datum?1:-1);
   return `<h1>Ausgaben</h1><p class="sub">Betriebsausgaben für die Einnahmen-Überschuss-Rechnung.</p>
   <div class="bar"><button class="btn primary" data-act="neuAusg">Ausgabe erfassen</button><button class="btn" data-go="lieferanten">Lieferanten</button><button class="btn" data-go="kasse">Kassenbuch</button></div>
-  <div class="list">${l.length?l.map(a=>`<div class="row" tabindex="0" data-act="editAusg" data-id="${a.id}"><div class="main"><div class="t">${esc(a.beschr||a.kat)}</div><div class="s">${dt(a.datum)} · ${esc(a.kat)}${a.lief?" · "+esc(a.lief):""}</div></div><div class="amt">${eur(pnum(a.brutto))}</div></div>`).join(""):'<div class="empty">Noch keine Ausgaben erfasst.</div>'}</div>`}
+  <div class="list">${l.length?l.map(a=>`<div class="row" tabindex="0" data-act="editAusg" data-id="${a.id}"><div class="main"><div class="t">${esc(a.beschr||a.kat)}</div><div class="s">${dt(a.datum)} · ${esc(a.kat)}${a.lief?" · "+esc(a.lief):""}${a.beleg?" · Nr. "+esc(a.beleg):""}${a.intern?" · "+esc(a.intern):""}</div></div>${(a.dateien||[]).length?`<span class="pill good">${(a.dateien||[]).length} Beleg${(a.dateien||[]).length>1?"e":""}</span>`:'<span class="pill warn">kein Beleg</span>'}<div class="amt">${eur(pnum(a.brutto))}</div></div>`).join(""):'<div class="empty">Noch keine Ausgaben erfasst.</div>'}</div>`}
+
+/* ---------- v9: Belege an Ausgaben ---------- */
+let ausgDat=[];
+const nextIntern=datum=>{const y=String(datum||today()).slice(0,4),pre="A-"+y+"-";const m=Math.max(0,...DB.ausgaben.filter(a=>a.intern&&a.intern.startsWith(pre)).map(a=>parseInt(a.intern.slice(pre.length))||0));return pre+String(m+1).padStart(3,"0")};
+const belegName=(a,f,i)=>((a.intern||"Beleg")+(a.beleg?"_"+a.beleg:"")+(i?"_"+(i+1):"")+(f.typ==="pdf"?".pdf":".jpg")).replace(/[^\wäöüÄÖÜß.\-]+/g,"_");
+function loadBelegImg(file){return new Promise((res,rej)=>{const u=URL.createObjectURL(file),im=new Image();im.onload=()=>{const m=1800,k=Math.min(1,m/Math.max(im.width,im.height)),w=Math.round(im.width*k),h=Math.round(im.height*k),c=document.createElement("canvas");c.width=w;c.height=h;const x=c.getContext("2d");x.fillStyle="#fff";x.fillRect(0,0,w,h);x.drawImage(im,0,0,w,h);URL.revokeObjectURL(u);res(c.toDataURL("image/jpeg",.8))};im.onerror=()=>{URL.revokeObjectURL(u);rej()};im.src=u})}
+const fileDataUrl=file=>new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result);r.onerror=rej;r.readAsDataURL(file)});
+function openBeleg(f,cap){if(f.typ==="pdf"){const b=atob(f.d.split(",")[1]),a=new Uint8Array(b.length);for(let i=0;i<b.length;i++)a[i]=b.charCodeAt(i);const u=URL.createObjectURL(new Blob([a],{type:"application/pdf"}));if(!window.open(u,"_blank"))location.href=u;setTimeout(()=>URL.revokeObjectURL(u),60000)}else lightbox(f.d,cap||f.name)}
+function drawBelege(){const g=$("#belegGrid");if(!g)return;g.innerHTML=ausgDat.length?ausgDat.map((f,i)=>`<div class="th">${f.typ==="pdf"?`<div class="pdfth" data-act="belegBig" data-i="${i}" role="button" tabindex="0">PDF<small>${esc(f.name)}</small></div>`:`<img src="${f.d}" alt="Beleg ${i+1}" data-act="belegBig" data-i="${i}">`}<button type="button" class="x" data-act="belegDel" data-i="${i}" aria-label="Beleg entfernen">✕</button></div>`).join(""):'<div class="sub" style="grid-column:1/-1;margin:0">Noch kein Beleg angehängt.</div>'}
 function ausgForm(a){a=a||{datum:today(),mwst:19};
   return `<form data-form="ausg" data-id="${a.id||""}"><div class="grid">
   <label class="f">Datum<input type="date" name="datum" value="${a.datum}" required></label>
-  <label class="f">Beleg-Nr.<input name="beleg" value="${esc(a.beleg||"")}"></label>
+  <label class="f">Rechnungs-/Beleg-Nr. (vom Lieferanten)<input name="beleg" value="${esc(a.beleg||"")}"></label>
   <label class="f wide">Beschreibung<input name="beschr" value="${esc(a.beschr||"")}"></label>
   <label class="f">Lieferant<input name="lief" list="liefL" value="${esc(a.lief||"")}">${liefList()}</label>
   <label class="f">Kategorie<select name="kat">${KAT.map(k=>`<option ${a.kat===k?"selected":""}>${k}</option>`).join("")}</select></label>
   <label class="f">Betrag brutto € *<input name="brutto" inputmode="decimal" value="${a.brutto!==undefined?esc(String(a.brutto).replace(".",",")):""}" required></label>
-  <label class="f">MwSt-Satz %<input name="mwst" inputmode="decimal" value="${esc(String(a.mwst??19).replace(".",","))}"></label></div>
+  <label class="f">MwSt-Satz %<input name="mwst" inputmode="decimal" value="${esc(String(a.mwst??19).replace(".",","))}"></label>
+  <div style="grid-column:1/-1"><div style="font-size:14px;color:var(--muted);margin-bottom:6px">Belege (Foto oder PDF)${a.intern?" · interne Nr. "+esc(a.intern):" · die interne Nr. wird beim Speichern vergeben"}</div><div id="belegGrid" class="thumbs"></div>
+  <div class="bar" style="margin-bottom:0"><label class="btn" style="cursor:pointer;position:relative">Foto aufnehmen<input id="belegCam" type="file" accept="image/*" capture="environment" style="position:absolute;opacity:0;width:1px;height:1px"></label><label class="btn" style="cursor:pointer;position:relative">Datei wählen (Foto oder PDF)<input id="belegF" type="file" accept="image/*,application/pdf" multiple style="position:absolute;opacity:0;width:1px;height:1px"></label></div></div></div>
   <div class="bar"><button class="btn primary" type="submit">Speichern</button>${a.id?'<button class="btn danger" type="button" data-act="delAusg" data-id="'+a.id+'">Löschen</button>':""}<button class="btn" type="button" data-act="closeSheet">Abbrechen</button></div></form>`}
 
 /* ---------- Auswertung ---------- */
@@ -2093,7 +2105,7 @@ function chartMon(mon){const W=640,H=250,L=52,R=8,T=10,B=28,pw=W-L-R,ph=H-T-B,mx
   mon.forEach((m,i)=>{const cx=L+gw*i+gw/2;g+=bar(cx-bw-1,m.e,"var(--s1)",`${MON[i]}: Einnahmen ${num(m.e)} €`)+bar(cx+1,m.a,"var(--s2)",`${MON[i]}: Ausgaben ${num(m.a)} €`)+`<text x="${cx}" y="${H-8}" text-anchor="middle" font-size="11" fill="var(--muted)">${MON[i]}</text>`});
   return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Einnahmen und Ausgaben je Monat">${g}</svg>`}
 function csvEin(y){const A=auswertung(y),rows=[["Bezahlt am","Rechnungsnr.","Rechnungsdatum","Zahlart","Netto","MwSt","Brutto"]];A.inc.forEach(r=>{rows.push([r.bezahlt,r.nr,r.datum,r.zahlart||"",num(r.netto),num(r.mwst),num(r.brutto)])});return rows}
-function csvAus(y){const A=auswertung(y),rows=[["Datum","Beleg-Nr.","Beschreibung","Lieferant","Kategorie","Netto","MwSt-Satz %","Vorsteuer","Brutto"]];A.out.forEach(a=>{const b=pnum(a.brutto),m=r2(b*pnum(a.mwst)/(100+pnum(a.mwst)));rows.push([a.datum,a.beleg||"",a.beschr||"",a.lief||"",a.kat,num(r2(b-m)),num(pnum(a.mwst)),num(m),num(b)])});return rows}
+function csvAus(y){const A=auswertung(y),rows=[["Datum","Interne Nr.","Rechnungs-/Beleg-Nr.","Beschreibung","Lieferant","Kategorie","Netto","MwSt-Satz %","Vorsteuer","Brutto","Beleg angehängt"]];A.out.forEach(a=>{const b=pnum(a.brutto),m=r2(b*pnum(a.mwst)/(100+pnum(a.mwst)));rows.push([a.datum,a.intern||"",a.beleg||"",a.beschr||"",a.lief||"",a.kat,num(r2(b-m)),num(pnum(a.mwst)),num(m),num(b),(a.dateien||[]).length?"ja":"nein"])});return rows}
 function csvKasse(von,bis){const R=kasseRun(von,bis),rows=[["Datum","Text","Beleg","Betrag","Saldo"],["","Anfangsbestand","",""  ,num(R.start)]];R.lines.forEach(l=>rows.push([l.datum,(l.auto?l.text.replace(/ · .*$/," (Rechnung)"):l.text),l.beleg,num(l.betrag),num(l.saldo)]));rows.push(["","Endbestand","","",num(R.end)]);return rows}
 
 
@@ -2257,8 +2269,11 @@ document.addEventListener("click",async e=>{
   case"neuLeist":sheet(leistForm(),"Neue Leistung");break;
   case"editLeist":sheet(leistForm(leist(id)),"Leistung bearbeiten");break;
   case"delLeist":confirmBox("Leistung löschen? Bereits geschriebene Rechnungen behalten ihre Positionen.","Löschen",()=>{mutate(d=>d.leistungen=d.leistungen.filter(l=>l.id!==id));render()});break;
-  case"neuAusg":sheet(ausgForm(),"Ausgabe erfassen");break;
-  case"editAusg":sheet(ausgForm(DB.ausgaben.find(x=>x.id===id)),"Ausgabe");break;
+  case"neuAusg":ausgDat=[];sheet(ausgForm(),"Ausgabe erfassen");drawBelege();break;
+  case"editAusg":{const ag=DB.ausgaben.find(x=>x.id===id);ausgDat=(ag.dateien||[]).map(x=>({...x}));sheet(ausgForm(ag),"Ausgabe");drawBelege();break}
+  case"belegDel":ausgDat.splice(+a.dataset.i,1);drawBelege();break;
+  case"belegBig":{const f=ausgDat[+a.dataset.i];if(f)openBeleg(f);break}
+  case"belegList":{const ag=DB.ausgaben.find(x=>x.id===id),f=(ag.dateien||[])[+a.dataset.i];if(f)openBeleg(f,(ag.intern||"")+" "+(ag.beschr||""));break}
   case"delAusg":confirmBox("Ausgabe löschen?","Löschen",()=>{mutate(d=>d.ausgaben=d.ausgaben.filter(x=>x.id!==id));render()});break;
   case"copyAusw":{const A=auswertung(ui.year);copy(`Jahr ${ui.year}\nEinnahmen brutto: ${num(A.eB)} €\nAusgaben brutto: ${num(A.aB)} €\nÜberschuss: ${num(DB.praxis.kleinunternehmer?A.eB-A.aB:A.eN-A.aN)} €`);break}
   case"csvAusw":download(`Auswertung-${ui.year}.csv`,"﻿"+csvAusw(),"text/csv");break;
@@ -2295,6 +2310,11 @@ document.addEventListener("change",async e=>{
   if(e.target.dataset&&e.target.dataset.mf){mf[e.target.dataset.mf]=e.target.dataset.mf==="stufe"?+e.target.value:e.target.value;render();return}
   if(e.target.id==="akteFotos"){ui.akteFotos=e.target.checked;render();return}
   if(e.target.id==="bkDays"){mutate(db=>db.praxis.bkDays=+e.target.value);toast("Gespeichert");return}
+  if(e.target.id==="belegF"||e.target.id==="belegCam"){const fs=[...e.target.files];e.target.value="";
+    for(const fi of fs){if(ausgDat.length>=8){toast("Höchstens 8 Belege je Ausgabe");break}
+      try{if(fi.type==="application/pdf"||/\.pdf$/i.test(fi.name)){if(fi.size>4e6){toast("Die PDF-Datei ist größer als 4 MB");continue}ausgDat.push({id:uid(),typ:"pdf",name:fi.name,d:await fileDataUrl(fi)})}
+      else ausgDat.push({id:uid(),typ:"img",name:fi.name||"Foto.jpg",d:await loadBelegImg(fi)})}catch(_){toast("Eine Datei konnte nicht gelesen werden")}}
+    drawBelege();return}
   if(e.target.id==="fotoF"){const fs=[...e.target.files];e.target.value="";let n=0;for(const fi of fs){if(befFotos.length>=12){toast("Höchstens 12 Fotos je Befund");break}try{befFotos.push({id:uid(),d:await loadFoto(fi),cap:"Befund"});n++}catch(_){toast("Ein Bild konnte nicht gelesen werden")}}drawFotos();return}
   if(e.target.dataset&&e.target.dataset.cap!==undefined){const f=befFotos[+e.target.dataset.cap];if(f)f.cap=e.target.value;return}
   if(e.target.id==="dayPick"&&e.target.value){ui.day=e.target.value;render();return}
@@ -2320,21 +2340,21 @@ document.addEventListener("submit",async e=>{e.preventDefault();const f=e.target
   if(k==="bew"){const id=f.dataset.id,dir=f.dataset.dir,m=pnum(d.menge);const a=DB.artikel.find(x=>x.id===id);if(m<=0){toast("Bitte eine Menge eingeben");return}
     if(dir==="-"&&m>pnum(a.bestand)){toast("So viel ist nicht auf Lager");return}
     mutate(db=>{const ar=db.artikel.find(x=>x.id===id);ar.bestand=r2(pnum(ar.bestand)+(dir==="+"?m:-m));db.lagerlog.push({id:uid(),artikel:id,datum:d.datum,menge:dir==="+"?m:-m,notiz:d.notiz||""});
-      if(dir==="+"){if(d.lief)ar.lief=d.lief;if(d.alsAusg&&pnum(d.brutto)>0)db.ausgaben.push({id:uid(),datum:d.datum,beleg:d.beleg||"",beschr:"Wareneinkauf: "+ar.bez+" ("+numShort(m)+" "+ar.einheit+")",lief:d.lief||"",kat:"Material / Verbrauch",brutto:pnum(d.brutto),mwst:db.praxis.kleinunternehmer?0:19})}});
+      if(dir==="+"){if(d.lief)ar.lief=d.lief;if(d.alsAusg&&pnum(d.brutto)>0)db.ausgaben.push({id:uid(),intern:nextIntern(d.datum),datum:d.datum,beleg:d.beleg||"",beschr:"Wareneinkauf: "+ar.bez+" ("+numShort(m)+" "+ar.einheit+")",lief:d.lief||"",kat:"Material / Verbrauch",brutto:pnum(d.brutto),mwst:db.praxis.kleinunternehmer?0:19})}});
     closeSheet();render();toast(dir==="+"&&d.alsAusg&&pnum(d.brutto)>0?"Zugang gebucht und als Ausgabe erfasst":"Gebucht")}
   if(k==="ger"){const id=f.dataset.id;mutate(db=>{const o={bez:d.bez.trim(),typ:d.typ||"",seriennr:d.seriennr||"",kauf:d.kauf||"",intervall:parseInt(d.intervall)||0,letzte:d.letzte||""};if(id)Object.assign(db.geraete.find(x=>x.id===id),o);else{o.id=uid();db.geraete.push(o)}});closeSheet();render();toast("Gespeichert")}
   if(k==="hyg"){const id=f.dataset.id;mutate(db=>{const o={datum:d.datum,zeit:d.zeit||"",art:d.art,geraet:d.geraet||"",charge:d.charge||"",programm:d.programm||"",instr:d.instr||"",ergebnis:d.ergebnis,von:d.von||"",notiz:d.notiz||""};if(id)Object.assign(db.hygiene.find(x=>x.id===id),o);else{o.id=uid();db.hygiene.push(o)}
     if(o.art==="Wartung / Prüfung Gerät"&&o.geraet){const g=db.geraete.find(x=>x.id===o.geraet);if(g&&(!g.letzte||o.datum>=g.letzte))g.letzte=o.datum}});closeSheet();render();toast("Eintrag gespeichert")}
   if(k==="kasse"){const id=f.dataset.id;mutate(db=>{const o={datum:d.datum,art:d.art,text:d.text||"",betrag:Math.abs(pnum(d.betrag)),beleg:d.beleg||""};
     if(id){const x=db.kasse.find(z=>z.id===id);Object.assign(x,o);const ag=x.ausgId&&db.ausgaben.find(z=>z.id===x.ausgId);if(ag)Object.assign(ag,{datum:o.datum,beleg:o.beleg,beschr:o.text,brutto:o.betrag})}
-    else{o.id=uid();if(o.art==="ausgabe"&&d.alsAusg){const aid=uid();o.ausgId=aid;db.ausgaben.push({id:aid,datum:o.datum,beleg:o.beleg,beschr:o.text||"Barausgabe",lief:"",kat:d.kat||"Sonstiges",brutto:o.betrag,mwst:db.praxis.kleinunternehmer?0:19})}db.kasse.push(o)}});closeSheet();render();toast("Buchung gespeichert")}
+    else{o.id=uid();if(o.art==="ausgabe"&&d.alsAusg){const aid=uid();o.ausgId=aid;db.ausgaben.push({id:aid,intern:nextIntern(o.datum),datum:o.datum,beleg:o.beleg,beschr:o.text||"Barausgabe",lief:"",kat:d.kat||"Sonstiges",brutto:o.betrag,mwst:db.praxis.kleinunternehmer?0:19})}db.kasse.push(o)}});closeSheet();render();toast("Buchung gespeichert")}
   if(k==="kasseAnf"){mutate(db=>db.praxis.kasseAnfang=pnum(d.b));closeSheet();render()}
   if(k==="termin"){const id=f.dataset.id;mutate(db=>{const o={patient:d.patient,datum:d.datum,zeit:d.zeit||"",dauer:parseInt(d.dauer)||45,wdh:parseInt(d.wdh)||0,notiz:d.notiz||""};if(id)Object.assign(db.termine.find(t=>t.id===id),o);else{o.id=uid();o.status="geplant";db.termine.push(o)}});if(ui.view==="termine")ui.day=d.datum;closeSheet();render();toast("Termin gespeichert")}
   if(k==="befund"){const id=f.dataset.id,pid=f.dataset.pid,m=new FormData(f).getAll("m");mutate(db=>{const o={patient:pid,datum:d.datum,merk:m,notiz:d.notiz||"",massn:d.massn||"",empf:d.empf||"",fotos:befFotos.map(x=>({id:x.id||uid(),d:x.d,cap:x.cap||"Befund"}))};if(id)Object.assign(db.befunde.find(b=>b.id===id),o);else{o.id=uid();db.befunde.push(o)}});closeSheet();render();toast("Befund gespeichert")}
   if(k==="beh"){const id=f.dataset.id,pid=f.dataset.pid;const leistIds=DB.leistungen.filter(l=>d["l_"+l.id]).map(l=>l.id);
     mutate(db=>{const o={datum:d.datum,km:d.km,leist:leistIds,notiz:d.notiz,patient:pid};if(id)Object.assign(db.behandlungen.find(b=>b.id===id),o);else{o.id=uid();db.behandlungen.push(o)}});const fo=f.dataset.tid?finishTermin(f.dataset.tid):"";closeSheet();render();toast(fo?"Gespeichert. Folgetermin am "+dt(fo):"Gespeichert")}
   if(k==="leist"){const id=f.dataset.id;mutate(db=>{const o={bez:d.bez.trim(),preis:pnum(d.preis),einheit:d.einheit,mwst:pnum(d.mwst),aktiv:!!d.aktiv};if(id)Object.assign(db.leistungen.find(l=>l.id===id),o);else{o.id=uid();db.leistungen.push(o)}});closeSheet();render();toast("Gespeichert")}
-  if(k==="ausg"){const id=f.dataset.id;mutate(db=>{const o={datum:d.datum,beleg:d.beleg,beschr:d.beschr,lief:d.lief,kat:d.kat,brutto:pnum(d.brutto),mwst:pnum(d.mwst)};if(id)Object.assign(db.ausgaben.find(a=>a.id===id),o);else{o.id=uid();db.ausgaben.push(o)}});closeSheet();render();toast("Gespeichert")}
+  if(k==="ausg"){const id=f.dataset.id;mutate(db=>{const o={datum:d.datum,beleg:d.beleg,beschr:d.beschr,lief:d.lief,kat:d.kat,brutto:pnum(d.brutto),mwst:pnum(d.mwst),dateien:ausgDat.map(x=>({...x}))};if(id){const ex=db.ausgaben.find(a=>a.id===id);Object.assign(ex,o);if(!ex.intern)ex.intern=nextIntern(ex.datum)}else{o.id=uid();o.intern=nextIntern(o.datum);db.ausgaben.push(o)}});closeSheet();render();toast("Gespeichert")}
   if(k==="pos"){const i=f.dataset.i;const o={lid:d.lid,bez:d.bez.trim(),menge:pnum(d.menge),preis:pnum(d.preis),mwst:pnum(d.mwst),rabatt:pnum(d.rabatt)};const rf=$('form[data-form="rechnung"]');if(rf)readRechnung(rf);if(i!==""&&i!==undefined)draft.pos[+i]=o;else draft.pos.push(o);closeSheet();render()}
   if(k==="rechnung"){readRechnung(f);if(commitRechnung()){render();toast("Gespeichert, Rechnung "+draft.nr)}}
   if(k==="paid"){const erst=f.dataset.modus==="erst",rs=rest(draft),b=pnum(d.betrag);
