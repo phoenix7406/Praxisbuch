@@ -74,6 +74,7 @@ label.chk{display:flex;gap:10px;align-items:center;min-height:var(--tap)}
 label.chk input{width:22px;height:22px}
 .tw{overflow-x:auto}
 table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+table.stamm{margin:0 0 4px}table.stamm th,table.stamm td{vertical-align:baseline}table.stamm th{width:32%;font-weight:600;font-size:14px;color:var(--muted);white-space:nowrap;padding-right:14px}.paper table.stamm th{color:#444;border-bottom:1px solid #ddd}.paper table.stamm td{font-size:14px}@media(max-width:560px){table.stamm,table.stamm tbody,table.stamm tr,table.stamm th,table.stamm td{display:block;width:auto}table.stamm tr{padding:8px 0;border-bottom:1px solid var(--line)}table.stamm th,table.stamm td,.paper table.stamm th{border:0;padding:1px 0;white-space:normal}table.stamm th{font-size:13px}}table.stamm td{overflow-wrap:anywhere}table.stamm tr:last-child th,table.stamm tr:last-child td{border-bottom:0}
 th,td{padding:9px 10px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
 th{font-size:13px;color:var(--muted);font-weight:600}
 td.r,th.r{text-align:right;white-space:nowrap}
@@ -1447,7 +1448,7 @@ const praxisHash=p=>{const{_u,_h,pinHash,bkDays,...r}=p;return hstr(JSON.stringi
 function stampDB(){
   if(!DB||!DB.praxis)return;const now=Date.now(),first=!DB._sv;
   DB._tomb=DB._tomb||{};DB._ids=DB._ids||{};
-  COLLS.forEach(c=>{DB[c]=DB[c]||[];const seen=new Set();if(c==="ausgaben")DB[c].forEach(a=>{if(!a.datum||typeof a.datum!=="string")a.datum=today()});
+  COLLS.forEach(c=>{DB[c]=DB[c]||[];const seen=new Set();if(c==="patienten")DB[c].forEach(x=>{delete x.kasse});if(c==="ausgaben")DB[c].forEach(a=>{if(!a.datum||typeof a.datum!=="string")a.datum=today()});
     DB[c].forEach(it=>{if(!it.id)it.id=uid();seen.add(it.id);const h=itemHash(it);
       if(first){if(!it._h){it._h=h;it._u=it._u||1}}else if(it._h!==h){it._h=h;it._u=now}});
     if(!first)(DB._ids[c]||[]).forEach(id=>{if(!seen.has(id))DB._tomb[c+":"+id]=now});
@@ -1736,11 +1737,13 @@ function patForm(p){p=p||{};const f=(l,n,t="text",x="")=>`<label class="f ${x}">
   <label class="f">Anrede<select name="anrede">${["","Frau","Herr","Divers"].map(o=>`<option ${p.anrede===o?"selected":""}>${o}</option>`).join("")}</select></label>
   ${f("Vorname *","vorname")}${f("Nachname *","nachname")}${f("Geburtsdatum","geb","date")}
   ${f("Straße, Nr.","strasse","text","wide")}${f("PLZ","plz")}${f("Ort","ort")}${f("Telefon","telefon","tel")}${f("E-Mail","email","email")}
-  ${f("Krankenkasse / Kostenträger","kasse","text","wide")}
   <label class="f wide">Hinweise (Allergien, Medikamente, Zugang)<textarea name="hinweis">${esc(p.hinweis||"")}</textarea></label>
   <label class="chk wide"><input type="checkbox" name="diabetes" ${p.diabetes?"checked":""}> Diabetes / Risikofuß</label>
   <label class="chk wide"><input type="checkbox" name="dsgvo" ${p.dsgvo?"checked":""}> Einwilligung zur Datenverarbeitung liegt vor</label>
   </div><div class="bar"><button class="btn primary" type="submit">Speichern</button><button class="btn" type="button" data-act="closeSheet">Abbrechen</button></div></form>`}
+function stammRows(p){const adr=[p.strasse,[p.plz,p.ort].filter(Boolean).join(" ")].filter(Boolean).join(", ");
+  return [["Name",[p.anrede,p.vorname,p.nachname].filter(Boolean).join(" ")],["Geburtsdatum",p.geb?dt(p.geb):""],["Anschrift",adr],["Telefon",p.telefon||""],["E-Mail",p.email||""],["Diabetes / Risikofuß",p.diabetes?"Ja":""],["Hinweise",p.hinweis||""],["Einwilligung Datenschutz",p.einw?"Unterschrieben am "+dt(p.einw.datum):(p.dsgvo?"Liegt vor":"Fehlt noch")]].filter(r=>r[1])}
+const stammTab=(p,cls)=>`<table class="stamm ${cls||""}"><tbody>${stammRows(p).map(([k,v])=>`<tr><th scope="row">${esc(k)}</th><td>${esc(v).replace(/\n/g,"<br>")}</td></tr>`).join("")}</tbody></table>`;
 function vPatient(){
   const p=pat(ui.id);if(!p){return `<p>Patient nicht gefunden.</p><button class="btn" data-go="patienten">Zurück</button>`}
   const beh=DB.behandlungen.filter(b=>b.patient===p.id).sort((a,b)=>a.datum<b.datum?1:-1);
@@ -1748,7 +1751,7 @@ function vPatient(){
   const unb=beh.filter(b=>!b.rechnung).length;
   return `<div class="bar"><button class="btn small" data-go="patienten">‹ Patienten</button></div>
   <h1>${esc(patName(p))}</h1><p class="sub">${esc([p.anrede,p.geb?"geb. "+dt(p.geb):""].filter(Boolean).join(" · "))}</p>
-  <div class="card"><div class="s" style="color:var(--muted)">${esc([p.strasse,[p.plz,p.ort].filter(Boolean).join(" ")].filter(Boolean).join(", "))||"Keine Anschrift"}<br>${esc([p.telefon,p.email].filter(Boolean).join(" · "))}${p.kasse?"<br>Kasse: "+esc(p.kasse):""}${p.hinweis?"<br><b style='color:var(--fg)'>Hinweis:</b> "+esc(p.hinweis):""}</div>
+  <div class="card"><h2 style="margin:0 0 8px">Stammdaten</h2>${stammTab(p)}
   <div class="bar" style="margin-bottom:0"><button class="btn small" data-act="editPatient" data-id="${p.id}">Bearbeiten</button><button class="btn small" data-go="akte" data-id="${p.id}">Patientenakte (PDF)</button><button class="btn small danger" data-act="delPatient" data-id="${p.id}">Löschen</button></div></div>
   <div class="bar" style="margin-top:22px"><h2 style="margin:0">Behandlungen</h2><span class="spacer"></span><button class="btn primary small" data-act="neuBeh" data-id="${p.id}">Neue Behandlung</button></div>
   <div class="list">${beh.length?beh.map(b=>`<div class="row" tabindex="0" data-act="editBeh" data-id="${b.id}"><div class="main"><div class="t">${dt(b.datum)}</div><div class="s">${esc(behText(b))}${b.notiz?" · "+esc(b.notiz):""}</div></div>${b.rechnung?'<span class="pill good">abgerechnet</span>':'<span class="pill warn">offen</span>'}</div>`).join(""):'<div class="empty">Noch keine Behandlung erfasst.</div>'}</div>
@@ -2031,7 +2034,7 @@ function hinweise(){const h=[],low=DB.artikel.filter(a=>pnum(a.min)>0&&pnum(a.be
 
 /* ---------- v5: Anamnese und Einwilligung ---------- */
 const VORERK=["Diabetes mellitus","Durchblutungsstörung (pAVK)","Neuropathie","Rheuma / Arthritis","Gicht","Herz-Kreislauf-Erkrankung","Bluthochdruck","Niereninsuffizienz","Gerinnungsstörung / Blutverdünner","Immunschwäche","Krebserkrankung","Lymphödem","Infektionskrankheit (Hygiene)","Schwangerschaft"];
-const EINW_TEXT="Ich willige ein, dass die Praxis (siehe oben) meine personenbezogenen Daten sowie meine Gesundheitsdaten (zum Beispiel Anamnese, Befunde, Fotos zur Dokumentation, Behandlungs- und Rechnungsdaten) zum Zweck der Behandlung, der Dokumentation und der Abrechnung erhebt, speichert und verarbeitet (Art. 6 Abs. 1 lit. b und Art. 9 Abs. 2 lit. a und h DSGVO).\n\nDie Daten werden ausschließlich auf dem Gerät der Praxis gespeichert und nicht ohne meine Zustimmung an Dritte weitergegeben, außer wenn dies für die Abrechnung, die Zusammenarbeit mit meinem behandelnden Arzt oder aufgrund gesetzlicher Pflichten erforderlich ist.\n\nDie Daten werden entsprechend den gesetzlichen Aufbewahrungsfristen aufbewahrt und danach gelöscht.\n\nIch habe das Recht auf Auskunft, Berichtigung, Löschung, Einschränkung der Verarbeitung und Datenübertragbarkeit sowie das Recht, mich bei einer Datenschutz-Aufsichtsbehörde zu beschweren. Ich kann diese Einwilligung jederzeit mit Wirkung für die Zukunft widerrufen. Die Einwilligung ist freiwillig; ohne sie ist eine Behandlung jedoch nicht möglich.";
+const EINW_TEXT="Ich willige ein, dass die Praxis (siehe oben) meine personenbezogenen Daten sowie meine Gesundheitsdaten (zum Beispiel Anamnese, Befunde, Fotos zur Dokumentation, Behandlungs- und Rechnungsdaten) zum Zweck der Behandlung, der Dokumentation und der Abrechnung erhebt, speichert und verarbeitet (Art. 6 Abs. 1 lit. b und Art. 9 Abs. 2 lit. a und h DSGVO).\n\nDie Daten werden ausschließlich auf dem Gerät der Praxis gespeichert und nicht ohne meine Zustimmung an Dritte weitergegeben, außer wenn dies aufgrund gesetzlicher Pflichten erforderlich ist.\n\nDie Daten werden entsprechend den gesetzlichen Aufbewahrungsfristen aufbewahrt und danach gelöscht.\n\nIch habe das Recht auf Auskunft, Berichtigung, Löschung, Einschränkung der Verarbeitung und Datenübertragbarkeit sowie das Recht, mich bei einer Datenschutz-Aufsichtsbehörde zu beschweren. Ich kann diese Einwilligung jederzeit mit Wirkung für die Zukunft widerrufen. Die Einwilligung ist freiwillig; ohne sie ist eine Behandlung jedoch nicht möglich.";
 function patExtra(p){const a=p.anam,e=p.einw;
   return `<div class="stats" style="grid-template-columns:repeat(auto-fit,minmax(290px,1fr));margin-top:18px">
   <div class="card"><b>Anamnese</b>${a?`<div class="s" style="color:var(--muted);margin:6px 0">erhoben am ${dt(a.datum)}<br>Allergien: ${esc(a.allergien||"keine angegeben")}<br>Medikamente: ${esc(a.med||"keine angegeben")}<br>Vorerkrankungen: ${esc((a.vor||[]).join(", ")||"keine angegeben")}${a.sonst?"<br>Sonstiges: "+esc(a.sonst):""}</div>`:'<div style="color:var(--muted);margin:6px 0">Noch nicht erfasst.</div>'}<div class="bar" style="margin:8px 0 0"><button class="btn small ${a?"":"primary"}" data-act="editAnam" data-id="${p.id}">${a?"Bearbeiten":"Anamnese erfassen"}</button></div></div>
@@ -2217,7 +2220,7 @@ function vAkte(){const p=pat(ui.id);if(!p)return"<p>Patient nicht gefunden.</p>"
   const beh=DB.behandlungen.filter(b=>b.patient===p.id).sort((a,b)=>a.datum<b.datum?-1:1),rech=DB.rechnungen.filter(r=>r.patient===p.id).sort((a,b)=>a.datum<b.datum?-1:1),bef=DB.befunde.filter(b=>b.patient===p.id).sort((a,b)=>a.datum<b.datum?-1:1),a=p.anam,e=p.einw;
   return `<div class="bar noprint"><button class="btn small" data-go="patient" data-id="${p.id}">‹ Zurück</button><label class="chk"><input type="checkbox" id="akteFotos" ${fo?"checked":""}> Fotos einbeziehen</label><span class="spacer"></span><button class="btn primary" data-act="print">Drucken / PDF</button></div>
   <div class="paper" id="paper">${P.logo?`<div class="logo-top"><img src="${P.logo}" alt="Logo"></div>`:""}<h3>${esc(P.name)}</h3><p style="margin:2px 0 8px">Patientenakte · Stand ${dt(today())}</p>
-  ${h3("Stammdaten")}<p>${esc([p.anrede,p.vorname,p.nachname].filter(Boolean).join(" "))}${p.geb?", geb. "+dt(p.geb):""}<br>${esc([p.strasse,[p.plz,p.ort].filter(Boolean).join(" ")].filter(Boolean).join(", "))}<br>${esc([p.telefon,p.email].filter(Boolean).join(" · "))}${p.kasse?"<br>Kasse: "+esc(p.kasse):""}${p.hinweis?"<br>Hinweis: "+esc(p.hinweis):""}</p>
+  ${h3("Stammdaten")}${stammTab(p,"sm")}
   ${h3("Anamnese")}${a?`<p>Erhoben am ${dt(a.datum)}<br>Allergien: ${esc(a.allergien||"keine angegeben")}<br>Medikamente: ${esc(a.med||"keine angegeben")}<br>Vorerkrankungen: ${esc((a.vor||[]).join(", ")||"keine angegeben")}${a.sonst?"<br>Sonstiges: "+esc(a.sonst):""}</p>`:"<p>Nicht erfasst.</p>"}
   ${h3("Datenschutz-Einwilligung")}<p>${e?"Unterschrieben am "+dt(e.datum):"Nicht erteilt."}</p>${e?`<img src="${e.sig}" alt="Unterschrift" style="max-height:60px">`:""}
   ${h3("Fußbefunde")}${bef.length?bef.map(b=>`<div style="margin:0 0 12px;break-inside:avoid"><b>${dt(b.datum)}</b><br>${esc((b.merk||[]).join(", "))}${b.notiz?"<br>Befund: "+esc(b.notiz):""}${b.massn?"<br>Maßnahmen: "+esc(b.massn):""}${b.empf?"<br>Empfehlung: "+esc(b.empf):""}${fo&&(b.fotos||[]).length?`<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">${b.fotos.map(f=>`<figure style="margin:0"><img src="${f.d}" alt="${esc(f.cap||"")}" style="height:110px;width:auto;border:1px solid #ccc"><figcaption style="font-size:11px">${esc(f.cap||"")}</figcaption></figure>`).join("")}</div>`:""}</div>`).join(""):"<p>Keine Befunde.</p>"}
@@ -2392,7 +2395,7 @@ function commitRechnung(){if(!draft.patient){toast("Bitte einen Patienten wähle
   const beh=draft.beh||[];persistDraft();if(draft.neu){mutate(d=>d.behandlungen.forEach(b=>{if(beh.includes(b.id))b.rechnung=draft.id}));draft.neu=false}return true}
 window.addEventListener("error",e=>{try{toast("Fehler: "+(e.message||"unbekannt")+" (Zeile "+e.lineno+")")}catch(_){}});window.addEventListener("unhandledrejection",e=>{try{toast("Fehler: "+((e.reason&&e.reason.message)||e.reason||"unbekannt"))}catch(_){}});
 document.addEventListener("submit",async e=>{e.preventDefault();const f=e.target,k=f.dataset.form,d=Object.fromEntries([...new FormData(f)].filter(([n,v])=>!(v instanceof File)));
-  if(k==="patient"){const id=f.dataset.id;mutate(db=>{const o={anrede:d.anrede,vorname:d.vorname.trim(),nachname:d.nachname.trim(),geb:d.geb,strasse:d.strasse,plz:d.plz,ort:d.ort,telefon:d.telefon,email:d.email,kasse:d.kasse,hinweis:d.hinweis,diabetes:!!d.diabetes,dsgvo:!!d.dsgvo};
+  if(k==="patient"){const id=f.dataset.id;mutate(db=>{const o={anrede:d.anrede,vorname:d.vorname.trim(),nachname:d.nachname.trim(),geb:d.geb,strasse:d.strasse,plz:d.plz,ort:d.ort,telefon:d.telefon,email:d.email,hinweis:d.hinweis,diabetes:!!d.diabetes,dsgvo:!!d.dsgvo};
     if(id){Object.assign(db.patienten.find(p=>p.id===id),o)}else{o.id=uid();db.patienten.push(o);ui.id=o.id}});closeSheet();if(id)render();else nav("patient",ui.id);toast("Gespeichert")}
   if(k==="fahrt"){const id=f.dataset.id;let km=pnum(d.km);if(!d.km&&pnum(d.tachoE)>pnum(d.tachoA))km=r2(pnum(d.tachoE)-pnum(d.tachoA));
     mutate(db=>{const o={datum:d.datum,art:d.art,von:d.von||"",nach:d.nach||"",zweck:d.zweck||"",patient:d.patient||"",tachoA:d.tachoA||"",tachoE:d.tachoE||"",km};if(id)Object.assign(db.fahrten.find(x=>x.id===id),o);else{o.id=uid();db.fahrten.push(o)}});closeSheet();render();toast("Fahrt gespeichert")}
