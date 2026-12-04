@@ -1392,17 +1392,52 @@ const mutate=fn=>{fn(DB);save()};
 
 /* ---------- NAS-Abgleich ---------- */
 const nasCfg=()=>{try{return JSON.parse(localStorage.getItem("pb-nas")||"null")}catch(_){return null}};
+const nfetch=(u,o)=>window.pbNative?window.pbNative.fetch(u,o).then(r=>({status:r.status,ok:r.status>=200&&r.status<300,json:async()=>JSON.parse(r.text)})):fetch(u,o);
 async function nasSync(){const c=nasCfg();if(!c)throw new Error("Nicht eingerichtet");
-  for(let t=0;t<4;t++){let r;try{r=await fetch(c.url,{headers:{"X-Token":c.tok},cache:"no-store"})}catch(_){throw new Error("NAS nicht erreichbar. Sind Sie im Praxis-WLAN?")}
+  for(let t=0;t<4;t++){let r;try{r=await nfetch(c.url,{headers:{"X-Token":c.tok},cache:"no-store"})}catch(_){throw new Error("NAS nicht erreichbar. Sind Sie im Praxis-WLAN?")}
     if(r.status===403)throw new Error("Zugangscode falsch");if(!r.ok)throw new Error("NAS-Adresse stimmt nicht (Antwort "+r.status+")");
     let j;try{j=await r.json()}catch(_){throw new Error("Unter dieser Adresse liegt keine sync.php")}
     let st={neu:0,upd:0,del:0,konf:[]};
     if(j.data){let R;try{R=JSON.parse(await decObj(JSON.parse(j.data),c.pw))}catch(_){throw new Error("Passwort passt nicht zur Datei auf dem NAS")}st=mergeIn(R)}
     stampDB();const txt=await encText(JSON.stringify(syncPayload()),c.pw,"sync",(c.dev||"Gerät")+", "+new Date().toLocaleString("de-DE"));
-    const w=await fetch(c.url,{method:"POST",headers:{"X-Token":c.tok,"Content-Type":"application/json"},body:JSON.stringify({rev:j.rev,data:txt}),cache:"no-store"});
+    const w=await nfetch(c.url,{method:"POST",headers:{"X-Token":c.tok,"Content-Type":"application/json"},body:JSON.stringify({rev:j.rev,data:txt}),cache:"no-store"});
     if(w.status===409)continue;if(!w.ok)throw new Error("Speichern auf dem NAS fehlgeschlagen ("+w.status+")");
     DB.lastNas=Date.now();save();return st}
   throw new Error("Das NAS ist gerade belegt. Bitte noch einmal versuchen")}
+
+/* ---------- Kalenderexport (.ics) ---------- */
+const icsEsc=t=>String(t==null?"":t).replace(/\\/g,"\\\\").replace(/;/g,"\\;").replace(/,/g,"\\,").replace(/\r?\n/g,"\\n");
+function icsFold(l){const enc=new TextEncoder();if(enc.encode(l).length<=74)return l;let out="",cur="",n=0,lim=74;for(const ch of l){const b=enc.encode(ch).length;if(n+b>lim){out+=cur+"\r\n";cur=" ";n=1;lim=74}cur+=ch;n+=b}return out+cur}
+const icsDt=(d,z)=>d.replace(/-/g,"")+"T"+z.replace(":","")+"00";
+function icsAdd(d,z,min){const t=new Date(d+"T"+z+":00");t.setMinutes(t.getMinutes()+min);const q=n=>String(n).padStart(2,"0");return t.getFullYear()+q(t.getMonth()+1)+q(t.getDate())+"T"+q(t.getHours())+q(t.getMinutes())+"00"}
+const ICS_TZ=["BEGIN:VTIMEZONE","TZID:Europe/Berlin","BEGIN:DAYLIGHT","TZOFFSETFROM:+0100","TZOFFSETTO:+0200","TZNAME:CEST","DTSTART:19700329T020000","RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU","END:DAYLIGHT","BEGIN:STANDARD","TZOFFSETFROM:+0200","TZOFFSETTO:+0100","TZNAME:CET","DTSTART:19701025T030000","RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU","END:STANDARD","END:VTIMEZONE"];
+function icsBuild(list,o){o=o||{};const P=DB.praxis,stamp=new Date().toISOString().replace(/[-:]/g,"").replace(/\.\d+/,""),L=["BEGIN:VCALENDAR","VERSION:2.0","PRODID:-//Praxisbuch//DE","CALSCALE:GREGORIAN","METHOD:PUBLISH","X-WR-CALNAME:"+icsEsc("Praxis-Termine"),"X-WR-TIMEZONE:Europe/Berlin",...ICS_TZ];
+  list.forEach(t=>{const p=pat(t.patient);if(!p||!t.datum)return;
+    const nm=o.name==="ohne"?"Termin":o.name==="init"?((p.vorname||"").slice(0,1)+". "+(p.nachname||"").slice(0,1)+".").trim():[p.vorname,p.nachname].filter(Boolean).join(" ");
+    const ad=o.adr===false?"":adresse(p);
+    const dsc=[t.notiz,(o.tel!==false&&p.telefon)?"Tel.: "+p.telefon:""].filter(Boolean).join("\n");
+    L.push("BEGIN:VEVENT","UID:"+t.id+"@praxisbuch","DTSTAMP:"+stamp,"SEQUENCE:"+Math.floor((t._u||0)/60000));
+    if(t.zeit&&/^\d{1,2}:\d{2}$/.test(t.zeit)){const z=t.zeit.padStart(5,"0");L.push("DTSTART;TZID=Europe/Berlin:"+icsDt(t.datum,z),"DTEND;TZID=Europe/Berlin:"+icsAdd(t.datum,z,t.dauer||45))}
+    else{const n=new Date(t.datum+"T12:00:00");n.setDate(n.getDate()+1);const q=x=>String(x).padStart(2,"0");L.push("DTSTART;VALUE=DATE:"+t.datum.replace(/-/g,""),"DTEND;VALUE=DATE:"+n.getFullYear()+q(n.getMonth()+1)+q(n.getDate()))}
+    L.push("SUMMARY:"+icsEsc((t.status==="abgesagt"?"ABGESAGT: ":"")+"Fußpflege – "+nm));
+    if(ad)L.push("LOCATION:"+icsEsc(ad));if(dsc)L.push("DESCRIPTION:"+icsEsc(dsc));
+    if(t.status==="abgesagt")L.push("STATUS:CANCELLED");
+    if(o.alarm>0&&t.zeit&&t.status!=="abgesagt")L.push("BEGIN:VALARM","ACTION:DISPLAY","DESCRIPTION:"+icsEsc("Termin in "+o.alarm+" Minuten"),"TRIGGER:-PT"+o.alarm+"M","END:VALARM");
+    L.push("END:VEVENT")});
+  L.push("END:VCALENDAR");return L.map(icsFold).join("\r\n")+"\r\n"}
+async function icsOut(name,text){
+  try{if(navigator.canShare){const f=new File([text],name,{type:"text/calendar"});if(navigator.canShare({files:[f]})){await navigator.share({files:[f],title:name});return}}}catch(e){if(e&&e.name==="AbortError")return}
+  download(name,text,"text/calendar")}
+function icsOpts(){const g=i=>$("#"+i);return{name:g("icN").value,adr:g("icA").checked,tel:g("icT").checked,alarm:+g("icR").value}}
+function icsSheet(tid){const P=DB.praxis,o=P.icsOpt||{name:"voll",adr:true,tel:false,alarm:30};
+  sheet(`<p class="sub">${tid?"Dieser Termin":"Termine"} als Datei für Kalender (iPad, iPhone, Mac, Google). Beim erneuten Export werden bereits importierte Termine aktualisiert statt doppelt angelegt.</p>
+  ${tid?"":`<label class="f">Welche Termine?<select id="icW"><option value="alle">Alle künftigen (ab heute)</option><option value="7">Die nächsten 7 Tage</option><option value="30">Die nächsten 30 Tage</option><option value="tag">Nur der gewählte Tag</option></select></label>`}
+  <label class="f">Name des Patienten im Kalender<select id="icN">${[["voll","Vor- und Nachname"],["init","Nur Initialen (z. B. A. M.)"],["ohne","Kein Name („Termin“)"]].map(([v,l])=>`<option value="${v}" ${o.name===v?"selected":""}>${l}</option>`).join("")}</select></label>
+  <label class="chk"><input type="checkbox" id="icA" ${o.adr?"checked":""}> Adresse des Patienten als Ort eintragen (für Navigation)</label>
+  <label class="chk"><input type="checkbox" id="icT" ${o.tel?"checked":""}> Telefonnummer in die Beschreibung</label>
+  <label class="f">Erinnerung<select id="icR">${[[0,"keine"],[15,"15 Minuten vorher"],[30,"30 Minuten vorher"],[60,"1 Stunde vorher"],[120,"2 Stunden vorher"]].map(([v,l])=>`<option value="${v}" ${(o.alarm||0)===v?"selected":""}>${l}</option>`).join("")}</select></label>
+  <div class="note">Hinweis Datenschutz: Termine mit Namen und Adresse liegen danach in Ihrem Kalender. Bei iCloud- oder Google-Kalendern sind sie auch auf deren Servern. Wählen Sie bei Bedarf „Nur Initialen“.</div>
+  <div class="bar"><button class="btn primary" data-act="doIcs" data-id="${tid||""}">Kalenderdatei erstellen</button><button class="btn" data-act="closeSheet">Abbrechen</button></div>`,"Kalenderexport")}
 
 /* ---------- Geräte-Abgleich und Verschlüsselung ---------- */
 const COLLS=["leistungen","patienten","behandlungen","rechnungen","ausgaben","termine","befunde","artikel","lagerlog","lieferanten","geraete","hygiene","kasse","fahrten"];
@@ -1932,7 +1967,7 @@ function vTermine(){const d=ui.day,list=DB.termine.filter(t=>t.datum===d).sort(t
   const up=DB.termine.filter(t=>t.datum>d&&t.status==="geplant").sort(terminSort).slice(0,20);
   const n=list.filter(t=>t.status!=="abgesagt").length;
   return `<h1>Termine</h1><p class="sub">${wd}${d===today()?" (heute)":""}${n?" · "+n+" Termin"+(n>1?"e":""):""}</p>
-  <div class="bar"><button class="btn small" data-act="dayPrev" aria-label="Vorheriger Tag">‹</button><button class="btn small" data-act="dayToday">Heute</button><button class="btn small" data-act="dayNext" aria-label="Nächster Tag">›</button><input type="date" id="dayPick" class="dp" value="${d}" aria-label="Datum wählen"><span class="spacer"></span><button class="btn primary" data-act="neuTermin">Neuer Termin</button></div>
+  <div class="bar"><button class="btn small" data-act="dayPrev" aria-label="Vorheriger Tag">‹</button><button class="btn small" data-act="dayToday">Heute</button><button class="btn small" data-act="dayNext" aria-label="Nächster Tag">›</button><input type="date" id="dayPick" class="dp" value="${d}" aria-label="Datum wählen"><span class="spacer"></span><button class="btn" data-act="icsSheet">Kalender-Export</button><button class="btn primary" data-act="neuTermin">Neuer Termin</button></div>
   <div class="list">${list.length?list.map(t=>terminRow(t)).join(""):'<div class="empty">Keine Termine an diesem Tag.</div>'}</div>
   <h2>Danach geplant</h2><div class="list">${up.length?up.map(t=>terminRow(t,true)).join(""):'<div class="empty">Keine weiteren Termine.</div>'}</div>`}
 function terminForm(t,pid,datum){t=t||{};const p=pid||t.patient||"";
@@ -1945,7 +1980,7 @@ function terminForm(t,pid,datum){t=t||{};const p=pid||t.patient||"";
   <label class="f">Wiederholung<select name="wdh">${[[0,"keine"],[3,"alle 3 Wochen"],[4,"alle 4 Wochen"],[6,"alle 6 Wochen"],[8,"alle 8 Wochen"],[12,"alle 12 Wochen"]].map(([v,l])=>`<option value="${v}" ${(t.wdh||0)===v?"selected":""}>${l}</option>`).join("")}</select></label>
   <label class="f wide">Notiz (z. B. Zugang, Klingel)<textarea name="notiz">${esc(t.notiz||"")}</textarea></label></div>
   <p class="sub" style="margin:8px 0 0">Bei einer Wiederholung wird nach „Behandlung erfassen“ automatisch der Folgetermin angelegt.</p>
-  <div class="bar"><button class="btn primary" type="submit">Speichern</button>${t.id?(t.status==="abgesagt"?`<button class="btn" type="button" data-act="terminAktiv" data-id="${t.id}">Wieder aktiv</button>`:`<button class="btn" type="button" data-act="terminAbsage" data-id="${t.id}">Absagen</button>`)+`<button class="btn danger" type="button" data-act="delTermin" data-id="${t.id}">Löschen</button>`:""}<button class="btn" type="button" data-act="closeSheet">Abbrechen</button></div></form>`}
+  <div class="bar"><button class="btn primary" type="submit">Speichern</button>${t.id?`<button class="btn" type="button" data-act="icsSheet" data-id="${t.id}">In Kalender</button>`+(t.status==="abgesagt"?`<button class="btn" type="button" data-act="terminAktiv" data-id="${t.id}">Wieder aktiv</button>`:`<button class="btn" type="button" data-act="terminAbsage" data-id="${t.id}">Absagen</button>`)+`<button class="btn danger" type="button" data-act="delTermin" data-id="${t.id}">Löschen</button>`:""}<button class="btn" type="button" data-act="closeSheet">Abbrechen</button></div></form>`}
 function finishTermin(tid){const t=DB.termine.find(x=>x.id===tid);if(!t)return"";let nd="";
   mutate(d=>{t.status="erledigt";if(t.wdh>0&&!t.folge){nd=addDays(t.datum,t.wdh*7);t.folge=true;d.termine.push({id:uid(),patient:t.patient,datum:nd,zeit:t.zeit,dauer:t.dauer,wdh:t.wdh,notiz:"",status:"geplant"})}});return nd}
 function patTermine(p){const l=DB.termine.filter(t=>t.patient===p.id&&t.status==="geplant"&&t.datum>=today()).sort(terminSort).slice(0,5);
@@ -2009,13 +2044,13 @@ function anamForm(p){const a=p.anam||{};return `<form data-form="anam" data-id="
   <label class="f wide">Sonstiges<textarea name="sonst">${esc(a.sonst||"")}</textarea></label></div>
   <div class="bar"><button class="btn primary" type="submit">Speichern</button><button class="btn" type="button" data-act="closeSheet">Abbrechen</button></div></form>`}
 const sig={n:0,down:false,x:0,y:0};
-function vEinw(){const p=pat(ui.id);if(!p)return"<p>Patient nicht gefunden.</p>";const P=DB.praxis,e=p.einw,txt=P.einwText||EINW_TEXT;
+function vEinw(){const p=pat(ui.id);if(!p)return"<p>Patient nicht gefunden.</p>";const P=DB.praxis,e=p.einw,txt=e&&e.text?e.text:(P.einwText||EINW_TEXT);
   return `<div class="bar noprint"><button class="btn small" data-go="patient" data-id="${p.id}">‹ Zurück</button><span class="spacer"></span>${e?`<button class="btn" data-act="einwNeu" data-id="${p.id}">Neu unterschreiben</button><button class="btn primary" data-act="print">Drucken / PDF</button>`:""}</div>
   <div class="paper" id="paper">${P.logo?`<div class="logo-top"><img src="${P.logo}" alt="Logo"></div>`:""}<h3>${esc(P.name)}</h3><p style="margin:2px 0 14px">${esc([P.inhaber,P.strasse,[P.plz,P.ort].filter(Boolean).join(" ")].filter(Boolean).join(", "))}</p>
   <h3 style="font-size:17px;margin:12px 0">Einwilligung in die Verarbeitung personenbezogener Daten und Gesundheitsdaten</h3>
   <p><b>Patient/in:</b> ${esc([p.vorname,p.nachname].filter(Boolean).join(" "))}${p.geb?", geb. "+dt(p.geb):""}</p>
   <div style="white-space:pre-wrap">${esc(txt)}</div>
-  <div style="margin-top:24px">${e?`<img src="${e.sig}" alt="Unterschrift" style="max-width:340px;max-height:140px;display:block;border-bottom:1px solid #111"><small>${esc(P.ort||"")}${P.ort?", ":""}${dt(e.datum)} · Unterschrift Patient/in</small>`:`<canvas id="sig" class="sig" aria-label="Unterschriftsfeld"></canvas><small>Bitte hier mit dem Finger oder einem Stift unterschreiben.</small><div class="bar noprint"><button class="btn" data-act="sigClear">Löschen</button><button class="btn primary" data-act="sigSave" data-id="${p.id}">Unterschrift speichern</button></div>`}</div></div>`}
+  <div style="margin-top:24px">${e?`<img src="${e.sig}" alt="Unterschrift" style="max-width:340px;max-height:140px;display:block;border-bottom:1px solid #111"><small>${esc(P.ort||"")}${P.ort?", ":""}${dt(e.datum)}${e.zeit?", "+esc(e.zeit)+" Uhr":""} · Unterschrift ${e.wer?esc(e.wer)+" (für Patient/in)":"Patient/in"}</small>`:`<canvas id="sig" class="sig" aria-label="Unterschriftsfeld"></canvas><small>Bitte hier mit dem Finger oder einem Stift unterschreiben.</small><label class="f noprint" style="margin-top:10px">Unterschreibt eine andere Person (z. B. Betreuung, Eltern)? Name und Beziehung:<input id="sigWho" placeholder="leer lassen, wenn der Patient selbst unterschreibt"></label><div class="bar noprint"><button class="btn" data-act="sigClear">Löschen</button><button class="btn primary" data-act="sigSave" data-id="${p.id}">Unterschrift speichern</button></div>`}</div></div>`}
 function initSig(){const c=$("#sig");if(!c)return;const r=c.getBoundingClientRect(),k=window.devicePixelRatio||1;c.width=Math.round(r.width*k);c.height=Math.round(r.height*k);const x=c.getContext("2d");x.scale(k,k);x.lineWidth=2.4;x.lineCap="round";x.lineJoin="round";x.strokeStyle="#111";sig.n=0;sig.down=false}
 document.addEventListener("pointerdown",e=>{if(e.target.id!=="sig")return;e.preventDefault();const c=e.target;try{c.setPointerCapture(e.pointerId)}catch(_){}const r=c.getBoundingClientRect();sig.down=true;sig.x=e.clientX-r.left;sig.y=e.clientY-r.top;const x=c.getContext("2d");x.beginPath();x.moveTo(sig.x,sig.y);x.lineTo(sig.x+.1,sig.y);x.stroke();sig.n++});
 document.addEventListener("pointermove",e=>{if(!sig.down||e.target.id!=="sig")return;e.preventDefault();const c=e.target,r=c.getBoundingClientRect(),x=c.getContext("2d"),nx=e.clientX-r.left,ny=e.clientY-r.top;x.beginPath();x.moveTo(sig.x,sig.y);x.lineTo(nx,ny);x.stroke();sig.x=nx;sig.y=ny;sig.n++});
@@ -2211,7 +2246,7 @@ document.addEventListener("click",async e=>{
   case"editAnam":sheet(anamForm(pat(id)),"Anamnese");break;
   case"einwNeu":confirmBox("Die vorhandene Unterschrift löschen und neu unterschreiben lassen?","Neu unterschreiben",()=>{mutate(d=>{delete d.patienten.find(p=>p.id===id).einw});render()});break;
   case"sigClear":initSig();break;
-  case"sigSave":{const c=$("#sig");if(!c||sig.n<8){toast("Bitte zuerst unterschreiben");break}mutate(d=>{const p=d.patienten.find(x=>x.id===id);p.einw={datum:today(),sig:c.toDataURL("image/png")};p.dsgvo=true});render();toast("Unterschrift gespeichert");break}
+  case"sigSave":{const c=$("#sig");if(!c||sig.n<8){toast("Bitte zuerst unterschreiben");break}mutate(d=>{const p=d.patienten.find(x=>x.id===id);const nw=new Date(),wer=($("#sigWho")&&$("#sigWho").value||"").trim();p.einw={datum:today(),zeit:String(nw.getHours()).padStart(2,"0")+":"+String(nw.getMinutes()).padStart(2,"0"),sig:c.toDataURL("image/png"),text:d.praxis.einwText||EINW_TEXT};if(wer)p.einw.wer=wer;p.dsgvo=true});render();toast("Unterschrift gespeichert");break}
   case"neuLief":sheet(liefForm(),"Neuer Lieferant");break;
   case"editLief":sheet(liefForm(DB.lieferanten.find(x=>x.id===id)),"Lieferant");break;
   case"delLief":confirmBox("Lieferant löschen? Bereits erfasste Ausgaben bleiben erhalten.","Löschen",()=>{mutate(d=>d.lieferanten=d.lieferanten.filter(x=>x.id!==id));render()});break;
@@ -2241,6 +2276,13 @@ document.addEventListener("click",async e=>{
   case"dayToday":ui.day=today();render();break;
   case"neuTermin":sheet(terminForm(null,"",ui.view==="termine"?ui.day:today()),"Neuer Termin");break;
   case"neuTerminPat":sheet(terminForm(null,id,today()),"Neuer Termin");break;
+  case"icsSheet":icsSheet(id);break;
+  case"doIcs":{const o=icsOpts();const w=$("#icW")?$("#icW").value:"";let list,nm;
+    if(id){list=DB.termine.filter(t=>t.id===id);nm="Termin"}
+    else{const t0=today(),lim=n=>{const d=new Date();d.setDate(d.getDate()+n);return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0")};
+      list=DB.termine.filter(t=>w==="tag"?t.datum===ui.day:w==="alle"?t.datum>=t0:(t.datum>=t0&&t.datum<=lim(+w)));nm=w==="tag"?"Termine-"+ui.day:"Termine"}
+    if(!list.length){toast("Keine Termine im gewählten Zeitraum");break}
+    mutate(d=>{d.praxis.icsOpt=o});closeSheet();await icsOut("Praxis-"+nm+"-"+today()+".ics",icsBuild(list,o));break}
   case"editTermin":{const t=DB.termine.find(x=>x.id===id);if(t)sheet(terminForm(t),"Termin");break}
   case"terminBeh":{const t=DB.termine.find(x=>x.id===id);if(t)sheet(behForm({datum:t.datum},t.patient,t.id),"Behandlung erfassen");break}
   case"terminAbsage":mutate(d=>{d.termine.find(x=>x.id===id).status="abgesagt"});closeSheet();render();toast("Termin abgesagt");break;
@@ -2305,7 +2347,7 @@ document.addEventListener("click",async e=>{
     if(!R||R.app!=="praxisbuch"||!R.colls){toast("Das ist keine Abgleichsdatei");break}
     const st=mergeIn(R);DB.lastSyncIn=Date.now();save();render();
     sheet(`<p><b>Zusammengeführt.</b></p><ul><li>${st.neu} neue Einträge</li><li>${st.upd} aktualisierte Einträge</li><li>${st.del} gelöschte Einträge</li>${st.praxis?"<li>Praxisdaten aktualisiert</li>":""}</ul>${st.konf.length?`<div class="note"><b>Doppelte Rechnungsnummern:</b> ${st.konf.map(esc).join(", ")}. Beide Geräte haben dieselbe Nummer vergeben. Die später angelegte Rechnung kann eine neue Nummer bekommen. Haben Sie diese Rechnung schon verschickt, informieren Sie den Empfänger.</div><div class="bar"><button class="btn primary" data-act="fixNr">Nummern ändern</button></div>`:""}<div class="bar"><button class="btn" data-act="closeSheet">Schließen</button></div>`,"Abgleich");break}
-  case"nasSetup":{const c=nasCfg()||{};sheet(`<p class="sub">Adresse der Datei sync.php auf dem NAS. Wenn die App selbst vom NAS geöffnet wird, genügt <b>sync.php</b>.</p><label class="f">Adresse<input id="nUrl" value="${esc(c.url||"sync.php")}"></label><label class="f">Zugangscode (aus sync.php)<input id="nTok" value="${esc(c.tok||"")}" autocapitalize="off" autocorrect="off"></label><label class="f">Passwort für die Verschlüsselung (auf allen Geräten gleich)<input id="nPw" type="password" value="${esc(c.pw||"")}"></label><label class="f">Name dieses Geräts<input id="nDev" value="${esc(c.dev||"")}" placeholder="z. B. iPad Praxis"></label><div class="bar"><button class="btn primary" data-act="doNasSetup">Speichern</button>${c.url?'<button class="btn danger" data-act="nasOff">Verbindung entfernen</button>':""}<button class="btn" data-act="closeSheet">Abbrechen</button></div><p class="sub">Zugangscode und Passwort werden nur auf diesem Gerät gespeichert.</p>`,"NAS-Abgleich einrichten");break}
+  case"nasSetup":{const c=nasCfg()||{};sheet(`<p class="sub">Adresse der Datei sync.php auf dem NAS. Wenn die App selbst vom NAS geöffnet wird, genügt <b>sync.php</b>.</p><label class="f">Adresse<input id="nUrl" value="${esc(c.url||(window.pbNative?"https://":"sync.php"))}"></label><label class="f">Zugangscode (aus sync.php)<input id="nTok" value="${esc(c.tok||"")}" autocapitalize="off" autocorrect="off"></label><label class="f">Passwort für die Verschlüsselung (auf allen Geräten gleich)<input id="nPw" type="password" value="${esc(c.pw||"")}"></label><label class="f">Name dieses Geräts<input id="nDev" value="${esc(c.dev||"")}" placeholder="z. B. iPad Praxis"></label><div class="bar"><button class="btn primary" data-act="doNasSetup">Speichern</button>${c.url?'<button class="btn danger" data-act="nasOff">Verbindung entfernen</button>':""}<button class="btn" data-act="closeSheet">Abbrechen</button></div><p class="sub">Zugangscode und Passwort werden nur auf diesem Gerät gespeichert.</p>`,"NAS-Abgleich einrichten");break}
   case"doNasSetup":{const u=$("#nUrl").value.trim(),t=$("#nTok").value.trim(),p=$("#nPw").value;if(!u||t.length<16||p.length<8){toast("Adresse, Zugangscode (mind. 16 Zeichen) und Passwort (mind. 8 Zeichen) eintragen");break}
     try{localStorage.setItem("pb-nas",JSON.stringify({url:u,tok:t,pw:p,dev:$("#nDev").value.trim()}))}catch(_){toast("Speichern nicht möglich");break}closeSheet();render();toast("Gespeichert. Jetzt abgleichen");break}
   case"nasOff":try{localStorage.removeItem("pb-nas")}catch(_){}closeSheet();render();toast("Verbindung entfernt");break;
